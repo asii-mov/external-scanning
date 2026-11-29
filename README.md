@@ -1,29 +1,10 @@
 # extscan
 
-extscan assesses hosts that face the internet. It is not a port scanner. A
-port scanner tells you that port 8080 is open. extscan tells you that the
-service on port 8080 publishes an API specification, that five of the nine
-operations in it need no login, and that one of them returned the user list
-when extscan asked for it. It then tells you what a person still has to decide
-before the report goes out.
-
-A run does four things.
-
-1. **It scans.** nmap finds the open TCP and UDP ports on each target and
-   identifies the service behind each port.
-2. **It examines each service.** extscan picks the checks that fit the
-   service. A web server gets nuclei templates and a search for exposed files.
-   A TLS port gets a certificate and cipher review. An SNMP port gets a check
-   for default community strings. A database port gets flagged as exposed.
-3. **It follows up what it found.** A finding that raises a question becomes
-   a lead, and extscan chases the lead with a further test. An AI model can
-   take part in this step. It reads what the checks returned, picks out what
-   matters, chooses what to chase next, and records its own findings.
-4. **It writes a report for a person.** The report gives the evidence for each
-   finding and a way to reproduce it. It starts with a manual review queue,
-   which lists the decisions that only a person can make. It also lists every
-   check that did not run, so a missing finding is never mistaken for a clean
-   result.
+Point extscan at an IP address and it does the first day of an external
+penetration test for you. It finds the open ports, works out what is running
+on each one, tests each service the way a tester would, and chases whatever
+looks interesting. Then it writes the report, with the evidence for every
+finding and a list of the decisions it has left for you.
 
 ```bash
 extscan quick 203.0.113.10              # one address, 25 common ports
@@ -31,67 +12,93 @@ extscan standard 203.0.113.0/27         # a range, about 1100 ports
 extscan aggressive scope.txt            # every address in a file, all 65535 ports
 ```
 
-extscan writes the report to `runs/<run-id>/report.md`. You do not need to
-configure anything first.
+The report is at `runs/<run-id>/report.md` when the command finishes. There is
+nothing to configure first.
 
-## What a run finds
+## More than a port scan
 
-This example comes from the lab in this repository, which runs nine exposed
-services on one address. `tests/fixtures/lab-run/` holds the full run.
+nmap tells you that port 8080 is open and that a web server is listening.
+That is where the real work starts, and it is the work extscan does.
 
-nmap reported nine open ports. One of them was an HTTP server on port 8080. A
-port scan stops there. extscan continued.
+Here is what happened to one port in the lab that ships with this repository.
+The full run is in `tests/fixtures/lab-run/`.
 
-1. The `http_fingerprint` probe requested about 23 paths that often disclose
-   information. It found `/swagger.json`, `/.env`, `/graphql` and `/metrics`.
-2. The Swagger hit raised an `openapi` lead. Chasing it parsed the
-   specification. The API has nine operations. Five declare no
-   authentication, and two of those five modify data.
-3. Each open read operation raised an `api_endpoint` lead. Chasing those sent
-   one GET to each. `/api/admin/users` answered without a login.
-4. extscan did not call the two write operations, because a write changes the
-   client's data. It put them in the manual review queue with the question an
-   auditor must answer.
-5. The `.env` file raised a `secret_file` lead. Chasing it confirmed that the
-   file holds credentials. That became the first item in the queue.
+1. nmap found a web server on port 8080.
+2. extscan requested about 23 paths that web servers often expose by mistake.
+   Four of them answered, including `/swagger.json` and `/.env`.
+3. extscan read the Swagger file. The API has nine operations. Five of them
+   need no login, and two of those five change data.
+4. extscan called the read-only operations to see whether the file was
+   telling the truth. `/api/admin/users` answered an anonymous request.
+5. extscan did not call the two operations that change data, because a test
+   should not alter a client's system. It put them in the report's review
+   queue with a question for you: does a gateway protect these, or are they
+   open?
+6. extscan fetched the `.env` file and found credentials in it. That became
+   the first item in the review queue.
 
-The same run found a Docker API, Redis, Elasticsearch and MySQL open to the
-network, two IIS diagnostic handlers, and SNMP that answers to a default
-community string. The report had 168 findings, which extscan grouped into 97
-distinct issues. It put 42 items in the manual review queue. It recorded one
-coverage gap.
+Every step after the first is a lead. A lead is a follow-up test that one
+finding sets off. Leads are how extscan gets from "this port is open" to
+"this is what an attacker can reach through it".
 
-A lead is how extscan gets from "this port is open" to "this is what the port
-exposes". Chasing a lead can raise more leads, up to a depth limit.
+The same run covered eight more services. It found a Docker API, Redis,
+Elasticsearch and MySQL open to the network, two IIS debug pages, and an SNMP
+agent that answers to the community string `public`. In total it produced 168
+findings covering 97 distinct issues. It marked 42 of them for your review,
+and it recorded one check that did not run.
+
+## What the report gives you
+
+The report is written for the person who has to sign it.
+
+- **A manual review queue comes first.** A scanner can prove that Swagger UI
+  is public. It cannot know whether the client meant it to be. Each item in
+  the queue names something extscan proved and the question you must answer
+  about it.
+- **Every finding has its evidence.** You get the response that proves the
+  finding and a command that reproduces it. Findings that rest on a version
+  banner are marked `tentative`, because extscan did not see the behaviour.
+- **Every gap is listed.** If nuclei was missing, a scan timed out, or UDP
+  needed root, the report says which checks did not run and on which hosts.
+  An empty section never means "we did not look".
+- **Repeated problems are grouped.** One expired certificate on forty hosts
+  is one task for the client, and the report presents it as one.
+
+You also get `report.json` for other tools, and a `report/` folder that opens
+in Obsidian with a note for each host and each finding. The section "Reports"
+below has the details.
 
 ## Where AI takes part
 
-The scanning and the tests are fixed code. They produce the same result on
-every run. AI adds judgement on top of that result, in two ways.
+The scanning and the tests are ordinary code, and they give the same result
+on every run. AI adds the judgement that code cannot, in two ways.
 
-**Claude Code drives the run.** `.claude/skills/extscan/SKILL.md` is a skill
-for Claude Code. With it, Claude runs the stages one at a time and reads the
-results between them. Every command that reads a run takes `--json` for this
-purpose. Claude does the work that a fixed check cannot do.
+### Claude Code runs the assessment
 
-- It reads the list of open services and tells you the important ones before
-  the report exists, such as a database open to the internet.
-- It reads the leads and chooses which ones to chase.
-- It reads the artefacts extscan saved, such as an API specification. The
-  tool counts the operations. Claude can tell that an unauthenticated
-  `DELETE /invoices/{id}` on a billing API matters and that `GET /health`
-  does not.
-- It connects findings across hosts. One expired certificate on six hosts is
-  one problem. An internal address range that appears in both an SNMP walk and
-  a metrics page is a finding.
-- It records each conclusion with `extscan note`. The finding carries the
-  source `claude-analysis`, so a reviewer can tell the model's reasoning from
-  tool output.
+This repository includes a skill for Claude Code at
+`.claude/skills/extscan/SKILL.md`. With it, Claude runs extscan one stage at a
+time and reads the results before it chooses the next step.
 
-**A model reviews API specifications during the run.** This runs without
-Claude Code and is off by default. When you enable it, the `chase` stage sends
-each exposed OpenAPI specification to a model. The model's commentary becomes
-a separate finding with the source `llm-analysis`. Enable it in a policy file.
+- Claude reads the open services and tells you the serious ones straight
+  away, such as a database that faces the internet.
+- Claude reads the leads and decides which are worth chasing.
+- Claude reads the files extscan saved. extscan counts the operations in an
+  API specification. Claude can see that an anonymous
+  `DELETE /invoices/{id}` on a billing API is the finding that matters and
+  that `GET /health` is not.
+- Claude connects findings across hosts. An internal address range that
+  shows up in both an SNMP walk and a metrics page is a finding that no
+  single check would report.
+- Claude records each conclusion with `extscan note`. The finding is
+  labelled `claude-analysis`, so a reviewer can tell reasoning from tool
+  output.
+
+### A model reviews API specifications
+
+You can also have extscan call a model itself, without Claude Code. This is
+off by default. When you turn it on, extscan sends each API specification it
+finds to the model and adds the model's commentary to the report as a
+separate finding labelled `llm-analysis`. Turn it on in a policy file.
 
 ```jsonc
 {"llm": {"enabled": true, "provider": "bedrock",
@@ -99,50 +106,32 @@ a separate finding with the source `llm-analysis`. Enable it in a policy file.
          "aws_region": "eu-west-2", "effort": "medium"}}
 ```
 
-`provider` is `anthropic` for the Claude API, or `bedrock`. Bedrock model IDs
-start with `anthropic.`. Bedrock also accepts cross-region IDs such as
-`us.anthropic.claude-opus-5-5` and inference-profile ARNs. AWS grants access
-per model and per region. A wrong region is the usual first failure, and
-`extscan providers` reports it.
+Set `provider` to `anthropic` for the Claude API or to `bedrock` for AWS
+Bedrock. Bedrock model IDs start with `anthropic.`, and AWS grants access to
+each model in each region separately. A wrong region is the usual first
+failure. `extscan providers` shows what is reachable without making a call.
 
-### Limits on the AI
+### What the AI cannot do
 
-The target wrote everything a model reads during a run. A page title or an
-API description can contain text that tries to instruct the model. extscan
-therefore limits what a model can do.
+Everything a model reads during a run was written by the system under test. A
+page title or an API description can carry text that tries to give the model
+orders. So extscan limits the model, whichever way you use it.
 
-- **A model cannot add a target.** extscan checks every request against the
-  targets, whoever asked for it. A host that a specification or a redirect
-  names is reported and never contacted.
-- **A model cannot write to a service.** extscan has no command that sends a
-  POST, PUT or DELETE to a discovered API, tests a password or exploits a
-  flaw.
-- **extscan treats the model's input as hostile.** It fences the evidence and
-  labels it as data. It strips the fence delimiter from the content, so the
-  content cannot close the fence. The system prompt says that an injected
-  instruction is a finding and the model must not follow it.
-- **The model's output is a suggestion.** extscan sets the severity of an
-  `llm-analysis` finding to `info` whatever the model says, marks the finding
-  tentative and flags it for review. The model cannot reorder the remediation
-  queue.
-- **Secrets stay on your machine.** extscan redacts evidence before it sends
-  it to the model. This is the only redaction in extscan. Reports keep the
-  evidence as captured.
+- **It cannot add a target.** extscan checks every request against your
+  targets. A host named in a redirect or a specification is reported and
+  never contacted.
+- **It cannot change anything on a target.** extscan has no command that
+  writes to a service, tries a password or exploits a flaw.
+- **It cannot raise a severity.** extscan sets every `llm-analysis` finding
+  to `info`, marks it `tentative` and flags it for your review.
+- **It never sees a secret.** extscan redacts evidence before sending it to
+  a model. The report keeps the evidence as captured.
+- **It is told to distrust its input.** extscan wraps the evidence in a
+  fence and labels it as data. The model's instructions say that an order
+  found inside the evidence is a finding to report.
 
-A run without AI finds the same exposures and writes the same report, without
-the commentary. The report says which analyses did not happen.
-
-## The stages
-
-extscan runs these stages in order.
-
-1. `recon` enumerates subdomains and checks DNS. It runs only when the scope
-   file has a `domain:` line.
-2. `discover` runs nmap over TCP and UDP.
-3. `probe` runs the checks that match each open service.
-4. `chase` resolves the leads that the probes raised.
-5. `screenshot` captures each web service.
-6. `report` triages the findings and writes the report.
+Without any AI, extscan finds the same exposures and writes the same report.
+Only the commentary is missing, and the report says so.
 
 ## Quick start
 
@@ -154,13 +143,14 @@ uv run extscan --dry-run quick 203.0.113.10
 uv run extscan quick 203.0.113.10
 ```
 
-`extscan doctor` lists the scanners that are installed and prints install
-commands for the missing ones. `--dry-run` prints every command and sends
-nothing. Without uv, run `python3 -m extscan` in place of `uv run extscan`.
+`extscan doctor` shows which scanners are installed and how to install the
+others. `--dry-run` prints every command and sends nothing, which is a good
+first step against a new target. If you do not use uv, run
+`python3 -m extscan` in place of `uv run extscan`.
 
 ### Targets
 
-A target is one of the three things below. You can give several in one command.
+A target is an address, a range or a scope file. You can give several.
 
 | You type | Meaning |
 |---|---|
@@ -172,42 +162,40 @@ A target is one of the three things below. You can give several in one command.
 extscan standard 203.0.113.0/27 198.51.100.14 --exclude 203.0.113.5
 ```
 
-extscan does not accept host names as targets. Give the addresses. A scope
-file can hold more than addresses, and the section "Scope file" below
-describes it.
+extscan takes addresses, not host names.
 
 ### Profiles
 
-The command you choose sets the profile.
+The command you run sets how thorough the scan is.
 
 | Command | TCP ports | Checks | Time |
 |---|---|---|---|
 | `quick` | 25 common ports | Web checks of medium severity and above. | Minutes. |
 | `standard` | About 1100 ports | Every check. | Tens of minutes per host. |
-| `aggressive` | All 65535 ports | Every check, with one more level of leads. | Hours on a wide range. |
+| `aggressive` | All 65535 ports | Every check, and leads are chased one level deeper. | Hours on a wide range. |
 
-`aggressive` scans more ports and follows leads further. It carries no more
-risk for the target than `standard`. Every profile is read-only. No profile
-runs denial-of-service checks, tests credentials or exploits anything.
+`aggressive` looks at more ports and chases leads further. It is no harder
+on the target than `standard`. All three profiles are read-only. None of them
+runs a denial-of-service check, tries a password or exploits anything.
 
 ### Options
 
 | Option | Effect |
 |---|---|
 | `--exclude 203.0.113.5` | extscan never touches this address or range. You can repeat the option. |
-| `--tcp-ports all\|top\|quick\|22,80,8000-8100` | Sets the TCP ports and overrides the profile's list. |
-| `--allow-private` | Permits internal and loopback targets. extscan refuses them by default because they are usually a typo. |
-| `--max-hosts N` | Permits a target list of more than 1024 hosts. |
-| `--name "edge review"` | Sets the label for the run and the report title. |
-| `--policy file.json` | Changes rates, tools or the model. `examples/policy.gentle.json` is an example. |
+| `--tcp-ports all\|top\|quick\|22,80,8000-8100` | Scans these TCP ports in place of the profile's list. |
+| `--allow-private` | Allows internal and loopback targets. extscan refuses them by default, because on an external scan they are usually a typo. |
+| `--max-hosts N` | Allows more than 1024 hosts in one run. |
+| `--name "edge review"` | Names the run and titles the report. |
+| `--policy file.json` | Changes scan rates, tools or the model. See `examples/policy.gentle.json`. |
 | `--dry-run` | Prints every command and sends no packets. |
 
-`extscan <command> --help` lists the remaining options.
+`extscan <command> --help` lists the rest.
 
 ### Scope file
 
-A scope file is a text file. Each bare line is a target. You can add settings
-as `key: value` lines. `#` starts a comment.
+A scope file is a plain text file. Put one target on each line. Add settings
+as `key: value` lines if you need them. `#` starts a comment.
 
 ```text
 # ACME perimeter
@@ -229,22 +217,22 @@ Every setting is optional.
 
 | Setting | Effect |
 |---|---|
-| `name:` | Sets the label for the run and the report title. |
+| `name:` | Names the run and titles the report. |
 | `client:` | Adds the client's name to the report. |
 | `exclude:` | extscan never touches this address or range. |
-| `hostname:` | Names a host extscan may send requests to. Its address must be a target. |
-| `domain:` | Names a domain to enumerate subdomains of and check in DNS. |
-| `max-hosts:` | Permits a target list of up to this many hosts. The default is 1024. |
-| `allow-private: yes` | Permits internal and loopback targets. |
+| `hostname:` | A host name extscan may send requests to. Its address must be a target. |
+| `domain:` | A domain to search for subdomains and check in DNS. |
+| `max-hosts:` | Allows up to this many hosts in one run. The default is 1024. |
+| `allow-private: yes` | Allows internal and loopback targets. |
 
-You can repeat `exclude:`, `hostname:` and `domain:`, or put several values on
-one line. `examples/scope.example.txt` is a fuller example.
+You can repeat `exclude:`, `hostname:` and `domain:`, or put several values
+on one line. `examples/scope.example.txt` is a longer example.
 
-extscan checks the targets before it sends a packet. It rejects a malformed
-range. It refuses internal addresses unless you pass `--allow-private`. It
-refuses a target list larger than `max-hosts`. During the run it checks every
-request against the targets again. If a redirect or an API specification
-points at another host, extscan reports that host and does not contact it.
+extscan checks your targets before it sends a packet. It rejects a malformed
+range, an internal address you did not allow, and a list longer than
+`max-hosts`. During the run it checks every single request against the
+targets again. When a redirect or an API specification points at some other
+host, extscan reports that host and leaves it alone.
 
 ### After the scan
 
@@ -255,89 +243,38 @@ extscan log latest                           # every action, in order
 extscan resume latest                        # continue an interrupted run
 ```
 
-`latest` is the newest run. A run id works in its place.
+`latest` means the newest run. You can use a run id in its place.
 
-## Design
+## The stages
 
-**Each stage saves its state to disk.** A stage reads and writes a run
-directory. You can stop after `discover`, look at the open ports, change the
-policy and continue. A dropped SSH session loses nothing.
+A run goes through six stages.
 
-**extscan records findings and leaves the judgement to you.** A tool can
-establish that Swagger UI is published. It cannot decide whether the client
-accepts that. extscan records the finding and the question for the auditor.
+1. `recon` searches for subdomains and checks DNS. It runs only when your
+   scope file has a `domain:` line.
+2. `discover` runs nmap over TCP and UDP.
+3. `probe` runs the checks that fit each open service.
+4. `chase` works through the leads. Chasing one lead can raise another, up to
+   a depth limit.
+5. `screenshot` captures each web service.
+6. `report` sorts the findings and writes the report.
 
-**The runtime uses only the Python standard library.** You install no
-packages on the machine you scan from. extscan implements SNMP itself, so
-`snmpwalk` is optional.
+Each stage saves its results to the run directory before the next one starts.
+You can stop after any stage, look at what it found, change the policy and
+carry on. If your SSH session drops, you lose nothing.
 
-## Install
+### Running one stage at a time
 
-extscan needs Python 3.10 or later and has no runtime dependencies. `uv sync`
-installs the development tools.
-
-Model-assisted analysis is optional and needs one extra package.
-
-```bash
-uv pip install 'extscan[llm]'       # the Claude API
-uv pip install 'extscan[bedrock]'   # AWS Bedrock
-uv run extscan providers            # shows which providers are reachable
-```
-
-Screenshots of web services need headless Chromium.
-
-```bash
-uv sync --extra screenshots && uv run playwright install chromium
-```
-
-Without Chromium, the `screenshot` stage records a coverage gap and the
-report describes web services in text.
-
-extscan needs nmap. It needs nuclei for the web checks. `sslscan`,
-`testssl.sh`, `subfinder` and `amass` are optional. When an optional tool is
-missing, extscan records a coverage gap and continues.
-
-Lint with `uv run ruff check .`. The formatter is configured and not enforced.
-`pyproject.toml` explains why.
-
-UDP scanning needs root. When you run extscan without root, it scans TCP
-only. It says so before `discover` starts, prints the command that adds UDP,
-and records a coverage gap. The gap stops a reader from taking "SNMP was
-never checked" for "no SNMP findings". This command runs the UDP scan and
-clears the gap.
-
-```bash
-sudo .venv/bin/extscan discover <run> --udp-only
-```
-
-## The lab
-
-The repository includes a lab. It starts nine deliberately exposed services on
-`127.0.0.2`. Use it to see a full run, a report and coverage gaps without
-scanning a real host.
-
-```bash
-uv run python -m tests.lab                # terminal 1, Ctrl-C stops it
-uv run extscan run examples/lab/scope.txt --policy examples/lab/policy.json   # terminal 2
-uv run extscan gaps latest
-```
-
-A lab run takes about 8 minutes with nuclei. `docs/LAB.md` lists the findings
-each service should produce.
-
-## Running one stage at a time
-
-`quick`, `standard` and `aggressive` run every stage. To inspect the results
-between stages, run the stages yourself.
+`quick`, `standard` and `aggressive` run all six stages. To look at the
+results between stages, run them yourself.
 
 ```bash
 extscan init 203.0.113.0/27          # creates the run and scans nothing
 extscan recon latest                 # subdomains and DNS checks
 extscan discover latest              # nmap over TCP and UDP
 extscan services latest              # lists the open services
-extscan probe latest                 # nuclei and the per-service probes
+extscan probe latest                 # nuclei and the per-service checks
 extscan leads latest                 # lists the open leads
-extscan chase latest --rounds 2      # resolves the leads
+extscan chase latest --rounds 2      # works through the leads
 extscan screenshot latest            # captures each web service
 extscan report latest                # writes report.md, report.json and report/
 ```
@@ -345,25 +282,77 @@ extscan report latest                # writes report.md, report.json and report/
 `extscan init` takes `--profile`. `extscan run TARGET... --profile aggressive`
 does the same as `extscan aggressive TARGET...`.
 
-When you start a run from addresses, extscan saves the targets to
+When you start a run from addresses, extscan saves them to
 `runs/<run-id>/scope.txt`. You can edit that file during the run, for example
-to exclude a host. The next stage reads the edited file.
+to exclude a host the client has asked you to leave alone. The next stage
+uses the edited file.
+
+## What it checks
+
+| Stage and check | What it covers |
+|---|---|
+| `discover` | nmap over TCP and UDP. It uses a SYN scan with root and a connect scan without. It identifies services and versions, runs the `default`, `safe` and `vuln` script categories, and fingerprints the operating system. |
+| `discover`, host names | The host names nmap reported for each live target. extscan checks each one for CNAME and MX records that point at nothing. It lists the names that fall under no `domain:` line in one informational finding. Skip this check with `dns.skip: ["host-names"]`. |
+| `probe`, `nuclei` | Templated web checks against every HTTP service. |
+| `probe`, `http_fingerprint` | The home page, the server fingerprint, the security headers and about 23 paths that often disclose information. It recognises a custom "not found" page that returns status 200. |
+| `probe`, `tls` | The certificate, its expiry date, whether it is self-signed, and the TLS versions the server accepts. |
+| `probe`, `snmp` | Default and guessable community strings. The built-in SNMP client only reads. |
+| `probe`, `exposure` | Databases, management interfaces and legacy services that should not face the internet. |
+| `probe`, `ssh` | The banner, and whether SSH should be exposed at all. |
+| `probe`, `iis` | IIS and ASP.NET. It checks `trace.axd` and `elmah.axd`, WebDAV verbs, the 8.3 short-name oracle, verbose error pages, version headers and default content. |
+| `probe`, `sslscan` | TLS cipher suites. It flags RC4, 3DES and export suites, CRIME, and insecure renegotiation. It needs `sslscan`. |
+| `recon`, subdomains | Certificate transparency logs, `subfinder` and `amass`. extscan resolves each name it finds. It scans a name whose address is a target. It reports every other name and never contacts it. |
+| `recon`, DNS | For each `domain:` line, extscan attempts a zone transfer from each nameserver and walks the zone's NSEC records. It recognises NSEC3 and does not try to crack it. It flags records that an attacker could take over, which are CNAME, MX and NS records that point at nothing, and delegations to nameservers that do not answer for the zone. It reports these and acts on none of them. The policy's `dns` section tunes or skips the checks. `subzones: true` extends them to each delegated sub-zone, up to `max_subzones`. |
+| `chase`, `openapi` | Finds the API specification and lists its operations. It flags the operations that declare no authentication, and the ones that write first. It notes any server the specification names that is not a target. |
+| `chase`, `graphql` | Whether introspection is on, how large the schema is, and whether it exposes mutations. |
+| `chase`, `api_endpoint` | Sends one GET to an operation that the specification says is open, and confirms whether it is. |
+| `chase`, `secret_file` | Files that hold credentials. The finding shows the values so that you can judge them. |
+| `chase`, `git_exposure` | Readable `.git` metadata. |
+| `chase`, `snmp_walk` | The interface and address tables, to show what the SNMP agent gives away. |
+
+`extscan probes` lists the registered probes. To cover a new kind of service,
+add one function to `extscan/probes.py` with a rule for which services it
+matches. Nothing else changes.
+
+## When something fails
+
+A scan that quietly checked half its targets is worse than one that failed
+outright, because someone will sign a report that rests on it. So extscan
+never lets a failure pass in silence. It retries until the check succeeds,
+or it records a coverage gap that names what was missed, or it stops and
+tells you why.
+
+| What goes wrong | What extscan does |
+|---|---|
+| nmap times out or is killed. | extscan recovers the hosts that nmap had finished from the partial output file. The coverage gap names the hosts it missed. |
+| The target list is large. | `discover` scans in batches of `nmap.chunk_size` hosts and saves each batch as it finishes. A timeout costs one batch, and `extscan resume` skips the batches that are done. |
+| nmap, nuclei or sslscan is not installed. | extscan records a coverage gap naming the checks it could not run, and carries on. `extscan doctor` warns you before you start. |
+| nuclei or a probe fails. | extscan records a coverage gap naming the services the tool did not finish. It leaves those services unmarked, so `extscan probe <run> --only <probe>` tries them again. |
+| UDP needs root. | extscan tells you before `discover` starts that the run is TCP only, and records a serious coverage gap. |
+| The model endpoint is down. | extscan retries a few times and then stops calling the endpoint for the rest of the stage. A hundred leads against a dead endpoint cost about six attempts. The findings keep their evidence and are flagged for your review. |
+| The model returns an unusable answer. | extscan does not retry, because the endpoint did answer. It counts this separately from an outage. |
+| A lead keeps failing. | extscan tries it up to `max_lead_attempts` times across runs, then gives up on it and records the error. One unreachable host cannot stall every resume. |
+| Almost every request fails. | extscan concludes that the problem is on your side, such as your network, VPN or DNS. It stops and says so. It does not write a report claiming that the client has nothing exposed. |
+| The process is killed. | Nothing is lost, because every step is saved to disk. `extscan resume <run>` carries on. |
+
+`extscan gaps <run>` lists the coverage gaps. The report shows them in its
+summary and again in a section of their own.
 
 ## Audit log
 
-Every run has an audit log at `runs/<run-id>/audit.jsonl`. extscan appends one
-timestamped line for each action. The log shows what extscan sent, to which
-host, and when.
+Every run keeps an audit log at `runs/<run-id>/audit.jsonl`. extscan adds one
+timestamped line for each thing it does. If the owner of a system asks what
+hit it, the log has the answer.
 
 | Action | What the line records |
 |---|---|
-| `cli.invoke` | The command line, the operating system user, the machine, the working directory and the extscan version. |
+| `cli.invoke` | The command line, the user who ran it, the machine, the working directory and the extscan version. |
 | `run.create` | The targets, the excluded addresses, the profile and the ports. |
-| `stage.start`, `stage.end` | Each stage, its duration and whether it failed. |
-| `command` | Each external command, such as nmap, nuclei or sslscan, with its arguments, exit code and duration. |
+| `stage.start`, `stage.end` | Each stage, how long it took and whether it failed. |
+| `command` | Each external command, such as nmap or nuclei, with its arguments, exit code and duration. |
 | `http.request` | Each HTTP request extscan sends, with the method, the URL, the status or error, and any redirect target. |
 | `tls.inspect`, `snmp.query`, `dns.query`, `dns.resolve` | Each TLS, SNMP and DNS exchange, with the server extscan asked. |
-| `browser.request`, `browser.blocked` | Each request the screenshot browser sent, and each request extscan blocked. |
+| `browser.request`, `browser.blocked` | Each request the screenshot browser sent, and each one extscan blocked. |
 | `llm.request` | Each model call, with the provider, the model and the number of characters sent. |
 | `scope.refused` | Each host extscan refused to contact, and the check that came across it. |
 
@@ -374,206 +363,186 @@ extscan log latest --action scope.refused
 extscan --json log latest --tail 50
 ```
 
-The audit log also covers later commands on the same run, such as `resume`,
-`note` and `resolve`. extscan does not log commands that only read a run. It
-logs a dry run and marks each command as not executed.
+Later commands on the same run, such as `resume` and `note`, add to the same
+log. Commands that only read a run are not logged. A dry run is logged, with
+each command marked as not executed.
 
-The audit log does not list the individual requests that nmap, nuclei and
-sslscan send. It records their full command lines. Their own output is in the
-run's `raw/` directory. `commands.jsonl` holds the same external commands with
-the paths of their output files.
-
-## What it checks
-
-| Stage and check | What it covers |
-|---|---|
-| `discover` | nmap over TCP and UDP. It uses a SYN scan with root and a connect scan without. It detects services and versions, runs the `default`, `safe` and `vuln` script categories, and fingerprints the operating system. |
-| `discover`, host names | The host names nmap reported for each live target. extscan checks each one for dangling CNAME and MX records. It lists names under no `domain:` line in one informational finding. Skip the check with `dns.skip: ["host-names"]`. |
-| `probe`, `nuclei` | Templated web checks against every HTTP service found. |
-| `probe`, `http_fingerprint` | The root page, the server fingerprint, the security headers and about 23 disclosure paths. It filters out soft 404 pages. |
-| `probe`, `tls` | The certificate, its expiry, whether it is self-signed, and the TLS versions the server offers. |
-| `probe`, `snmp` | Default and guessable community strings. The built-in client only reads. |
-| `probe`, `exposure` | Databases, management interfaces and legacy services that should not face the internet. |
-| `probe`, `ssh` | The banner and whether SSH should be exposed. |
-| `probe`, `iis` | IIS and ASP.NET. It checks `trace.axd` and `elmah.axd`, WebDAV verbs, the 8.3 short-name oracle, verbose error pages, version headers and default content. |
-| `probe`, `sslscan` | TLS cipher suites. It flags RC4, 3DES and export suites, CRIME, and insecure renegotiation. It needs `sslscan`. |
-| `recon`, subdomains | Certificate transparency logs, `subfinder` and `amass`. extscan resolves each name. It scans a name that resolves to a target. It reports any other name and never contacts it. |
-| `recon`, DNS | For each `domain:` line, the built-in DNS client tries a zone transfer against each nameserver and walks NSEC records. It recognises NSEC3 and does not crack it. It flags takeover candidates from dangling CNAME, MX and NS records and from lame delegations. It only reports. The policy's `dns` section tunes or skips these checks. `subzones: true` also covers each delegated sub-zone, up to `max_subzones`. |
-| `chase`, `openapi` | Finds the specification and lists its operations. It flags operations that declare no authentication, and write operations first. It notes servers that are not targets. |
-| `chase`, `graphql` | Introspection, the schema size and whether mutations are exposed. |
-| `chase`, `api_endpoint` | Sends one GET to an operation documented as open and confirms that it is. |
-| `chase`, `secret_file` | Files that hold credentials. The finding shows the values for review. |
-| `chase`, `git_exposure` | Readable `.git` metadata. |
-| `chase`, `snmp_walk` | The interface and address tables, which show what the SNMP exposure discloses. |
-
-`extscan probes` lists the registered probes. To add a service family, add one
-function with a match predicate to `extscan/probes.py`. The pipeline needs no
-change.
-
-## Failures
-
-A scan that checked half of its targets must not look like a clean result,
-because someone signs a report based on it. extscan handles every failure in
-one of three ways. It retries and succeeds, it records a named coverage gap,
-or it aborts with a message.
-
-| Failure | What extscan does |
-|---|---|
-| nmap times out or is killed. | extscan recovers the completed hosts from the truncated XML. The coverage gap names the hosts that were not scanned. nmap writes `-oA` output, so `nmap --resume` also works. |
-| The target list is large. | `discover` runs in batches of `nmap.chunk_size` hosts and checkpoints each batch. A timeout loses one batch. `extscan resume` skips the finished batches. |
-| nmap, nuclei or sslscan is not installed. | extscan records a coverage gap that names the missing checks and continues. `extscan doctor` reports the missing tool before the run. |
-| nuclei or a probe fails. | A tool that is killed, times out or crashes becomes a coverage gap that names the services it did not finish. Those services stay unmarked, so `extscan probe <run> --only <probe>` retries them. |
-| UDP needs root. | extscan prints a notice before `discover` starts and records a serious coverage gap. |
-| The model endpoint is down. | extscan retries with jittered backoff. A circuit breaker then stops further calls. 100 leads against a dead endpoint cost about 6 HTTP attempts. Findings keep their evidence and get a review flag. |
-| The model returns an unusable answer. | extscan does not retry, because the endpoint answered. It counts this apart from an outage. |
-| A lead keeps failing. | extscan retries it up to `max_lead_attempts` times across runs. It then abandons the lead and records the error, so one unreachable host cannot block every resume. |
-| Almost every request fails. | extscan concludes that the fault is local, such as egress, VPN or DNS. It stops and says so. It does not write a report that shows the targets as closed. |
-| The process is killed. | extscan saves state to disk after every step. `extscan resume <run>` continues. |
-
-`extscan gaps <run>` lists the coverage gaps. The report shows them in the
-summary and in a section of their own above the service inventory.
+The log does not list the individual packets that nmap, nuclei and sslscan
+send. It records their full command lines, and their own output is in the
+run's `raw/` directory.
 
 ## Safety properties
 
-Tests in `tests/test_safety_invariants.py` cover these properties. A policy
-file can change only the one that says so.
+The tests in `tests/test_safety_invariants.py` check these properties. A
+policy file can change only the one that says so.
 
 - **extscan only reads.** It sends GET requests, opens connections and sends
-  queries. It tests no credentials, and it excludes nuclei's `default-login`
-  and `creds-stuffing` templates. It sends no SNMP SET, writes nothing to a
-  service and exploits nothing. When it cannot establish the impact without
-  going further, the finding says so and asks a person.
-- **extscan checks every request against the targets.** Leads come from
-  scanner output, HTTP redirects and OpenAPI `servers` blocks, and the target
-  controls all of them. When a host redirects to `169.254.169.254`, extscan
-  refuses the request, records a finding and does not follow the redirect.
-- **extscan never uses a shell.** It runs every command as an argument list,
-  so a string from the target cannot reach a shell.
-- **extscan excludes disruptive NSE scripts and scripts that send data to
-  third parties.** The `dos` and `external` categories and
-  `http-slowloris-check` do not run. `external` covers scripts such as
-  `vulners` and `dns-blacklist`, which send target details to third-party
-  services. A policy file can change this list with `nmap.exclude_scripts`.
-- **extscan excludes destructive nuclei templates.** These are the `dos`,
-  `intrusive`, `fuzz` and `brute-force` tags. Out-of-band detection is off by
-  default, because a public interactsh relay would see the client's traffic.
-- **extscan ignores the system proxy.** An `http_proxy` variable in your
-  shell would route the client's traffic through a third party, and the
-  results would describe the proxy.
-- **Reports show secrets.** Evidence keeps the values extscan found, such as
-  the keys and values of an `.env` file, cookies and community strings.
-  extscan also screenshots the pages that hold them. The reviewer can then
-  tell a live credential from an expired one or a placeholder. Review and
-  sanitise a report before you send it to anyone.
-- **DNS queries stay on the scope file's domains.** `Scope.assert_dns_name`
-  in `extscan/scope.py` checks every DNS query. The name must be on a `domain:`
-  line or sit under one. extscan sends zone transfers and NSEC walks only to
-  the zone's own nameservers. For a sub-zone, those are the nameservers its
-  parent's referral names. When a CNAME, MX or NS record points outside the
-  zone, extscan sends one A query through the resolver to see whether the
-  name exists. It never contacts that name, never sends it HTTP and never
-  tries to claim it. It sends only the QUERY opcode.
-- **A host name does not add its zone.** One kind of name passes that check
-  without a `domain:` line. It is a host name that nmap reported for a
-  target. extscan asks the resolver for its A and MX records and nothing
-  else. It never looks up the zone's nameservers, asks them for a transfer or
-  walks the zone.
-- **Screenshots stay on the targets.** extscan checks every request the
-  browser sends, including subresources and each redirect hop. It blocks a
-  request to any other host and lists it in the screenshot's caption.
-- **Every action is logged.** The audit log records every command and every
-  request. The report summarises the commands, so you can reproduce a finding.
+  queries. It never tries a password, and it leaves out nuclei's
+  `default-login` and `creds-stuffing` templates. It never sends an SNMP SET,
+  writes to a service or exploits a flaw. When it cannot tell how serious a
+  finding is without going further, it says so and asks you.
+- **Every request is checked against your targets.** Leads come from scanner
+  output, HTTP redirects and API specifications, and the system under test
+  controls all three. When a host redirects to `169.254.169.254`, extscan
+  refuses the request and records the redirect as a finding.
+- **No command passes through a shell.** extscan runs each command as a list
+  of arguments, so text taken from a target cannot become a shell command.
+- **Disruptive nmap scripts are left out.** The `dos` category and
+  `http-slowloris-check` do not run. Nor does the `external` category, whose
+  scripts send details of the target to third-party services. This is the
+  one property a policy file can change, with `nmap.exclude_scripts`.
+- **Destructive nuclei templates are left out.** These are the templates
+  tagged `dos`, `intrusive`, `fuzz` or `brute-force`. Out-of-band detection
+  is off by default, because it would route the client's traffic through a
+  public relay.
+- **The system proxy is ignored.** An `http_proxy` variable in your shell
+  would send the client's traffic through a third party, and the results
+  would describe the proxy.
+- **Reports show secrets.** The evidence keeps what extscan found, including
+  the contents of an `.env` file, cookies and community strings, and extscan
+  screenshots the pages that hold them. You need the real value to tell a
+  live credential from an expired one. Remove the secrets before you send a
+  report to anyone.
+- **DNS queries stay inside your domains.** extscan only queries a name that
+  is on a `domain:` line or under one. It sends zone transfers and NSEC walks
+  only to that zone's own nameservers. When a record points outside the zone,
+  extscan asks a resolver whether the name exists. It never contacts that
+  name and never tries to claim it.
+- **A host name does not open its zone.** A host name that nmap reported for
+  a target is the one exception to the rule above. extscan asks a resolver
+  for that name's A and MX records and nothing more. It never looks up the
+  zone's nameservers or asks them for a transfer.
+- **Screenshots stay on your targets.** extscan checks every request the
+  browser makes, including images, scripts and each step of a redirect. It
+  blocks a request to any other host and names it in the screenshot's
+  caption.
+- **Everything is logged.** The audit log records every command and every
+  request.
 
 ## Reports
 
-`report.md` is for people and `report.json` is for tools. The report has seven
-sections.
+`report.md` is for people and `report.json` is for tools. The report has
+seven sections.
 
-1. Scope lists what extscan scanned and what it excluded.
+1. Scope lists what extscan scanned and what it left out.
 2. Summary counts the findings by severity.
-3. Manual review queue lists the items that need a person, in order. Each
-   item names the decision required.
-4. Systemic issues groups a finding that appears on three or more hosts into
-   one remediation task.
-5. Findings lists each finding by severity, with its evidence and a way to
-   reproduce it.
-6. Service inventory lists the open services.
-7. Methodology and limitations lists the stages run, the coverage gaps, the
-   tool versions and the command log.
+3. Manual review queue lists the items that need you, most serious first.
+   Each one names the decision to make.
+4. Systemic issues presents a problem found on three or more hosts as one
+   task.
+5. Findings gives each finding with its evidence and a way to reproduce it.
+6. Service inventory lists every open service.
+7. Methodology and limitations lists the stages that ran, the coverage gaps,
+   the tool versions and the commands.
 
 `report/` holds the same run as an Obsidian vault. Open the folder in Obsidian
 and start at `00 Summary.md`.
 
-- `00 Summary` describes the work in the order it happened. It covers the
-  scope, the nmap commands as run, each service family with screenshots and a
-  proof block per finding, the leads, and the checks that did not run. It
-  flags the manual review queue and the coverage gaps at the top.
-- `hosts/` has one note per host. A note lists the host's services, the
-  checks run on each, the screenshots and the findings.
-- `findings/` has one note per finding. A note holds the evidence, the proof,
-  a command to reproduce the finding, and the remediation.
+- `00 Summary` tells the run in the order it happened. It covers the scope,
+  the nmap commands, each kind of service with its screenshots and proof, the
+  leads, and the checks that did not run. The manual review queue and the
+  coverage gaps are flagged at the top.
+- `hosts/` has one note for each host, with its services, the checks run on
+  each, the screenshots and the findings.
+- `findings/` has one note for each finding, with the evidence, the proof, a
+  command to reproduce it and the fix.
 - `Manual review queue`, `Coverage gaps` and `Methodology` are notes of their
-  own. `Methodology` holds the full command log.
+  own.
 
-Each note has YAML frontmatter with the severity, host, port and tags, for
-Dataview. Notes link to each other with `[[wikilinks]]`. extscan escapes
-scanner text, so a hostile page title cannot embed a note or make Obsidian
-fetch a URL. When extscan renders the vault again, it replaces the notes it
-wrote and leaves your notes and `.obsidian/` alone.
+Each note has YAML frontmatter with the severity, host, port and tags, so
+Dataview can query the vault. extscan escapes any text that came from a
+scanner, so a hostile page title cannot embed a note or make Obsidian fetch a
+URL. When extscan writes the vault again, it replaces its own notes and
+leaves yours alone.
 
-extscan marks a finding `tentative` when it comes from a version banner or a
-specification and extscan did not observe the behaviour. Keep that mark when
-you write up the finding.
+## Install
+
+extscan needs Python 3.10 or later and no other Python packages. `uv sync`
+installs the development tools.
+
+It needs nmap, and it needs nuclei for the web checks. `sslscan`,
+`testssl.sh`, `subfinder` and `amass` are optional. When an optional tool is
+missing, extscan records a coverage gap and carries on.
+
+The model review needs one extra package.
+
+```bash
+uv pip install 'extscan[llm]'       # the Claude API
+uv pip install 'extscan[bedrock]'   # AWS Bedrock
+uv run extscan providers            # shows which providers are reachable
+```
+
+Screenshots need headless Chromium. Without it, the report describes web
+services in text and records a coverage gap.
+
+```bash
+uv sync --extra screenshots && uv run playwright install chromium
+```
+
+UDP scanning needs root. Without root, extscan scans TCP only, tells you so
+before it starts, and records a coverage gap. That gap stops anyone reading
+"SNMP was never checked" as "SNMP is fine". This command adds the UDP scan
+afterwards and clears the gap.
+
+```bash
+sudo .venv/bin/extscan discover <run> --udp-only
+```
+
+extscan uses only the Python standard library at run time, so there is
+nothing to install with pip on the machine you scan from. It has its own SNMP
+client, so you do not need `snmpwalk`.
+
+## The lab
+
+The repository includes a lab that starts nine deliberately exposed services
+on `127.0.0.2`. Use it to see a full run and a real report without scanning
+anything that matters.
+
+```bash
+uv run python -m tests.lab                # terminal 1, Ctrl-C stops it
+uv run extscan run examples/lab/scope.txt --policy examples/lab/policy.json   # terminal 2
+uv run extscan gaps latest
+```
+
+A lab run takes about 8 minutes with nuclei. `docs/LAB.md` lists what each
+service should produce.
 
 ## Tests
 
 ```bash
 uv run python -m unittest discover -s tests -t .
+uv run ruff check .
 ```
 
-The suite has about 500 tests, takes about 25 seconds and uses no network. It
-needs no scanners, because it runs on fixtures. The parser tests read
-captured nmap and sslscan XML and nuclei JSONL. The SNMP tests talk to a fake
-agent over a real UDP socket. The tests for `probe`, `chase` and `report` use
-three local HTTP servers. One is deliberately exposed, one imitates IIS and
-one is hardened.
+The suite has about 500 tests and takes about 25 seconds. It needs no
+scanners and no network, because it runs on recorded scanner output and
+local servers. The parser tests read saved nmap, sslscan and nuclei output.
+The SNMP tests talk to a fake agent over a real UDP socket. The end-to-end
+tests scan three local web servers, one deliberately exposed, one that
+imitates IIS, and one that is properly locked down.
 
-`tests/fuzz_failures.py` fuzzes the failure paths with Hypothesis. Fake
-`nmap`, `nuclei` and `sslscan` binaries exit with random codes and signals,
-hang, or write truncated, random or bit-flipped output. The fuzzer fails a
-run that crashes, that has a failed tool with no coverage gap, or that marks
-a service as checked by a failed tool. It first replays the past
-counterexamples in `tests/fuzz_corpus.json`. The fuzzer takes several minutes,
-so you run it yourself.
+`tests/fuzz_failures.py` attacks the failure handling. It swaps in fake
+`nmap`, `nuclei` and `sslscan` programs that exit with random codes, hang, or
+write truncated and corrupted output. A run fails the test if extscan
+crashes, loses a failure without recording a coverage gap, or marks a service
+as checked by a tool that failed. The fuzzer takes several minutes, so it
+does not run with the main suite.
 
 ```bash
 uv run python -m unittest tests.fuzz_failures -v
 ```
 
-`tests/fixtures/lab-run/` is a complete lab run with real nmap and nuclei
-output. Use it to work on reports without running scanners.
-`bash scripts/cloud-setup.sh` installs nmap, sslscan, and pinned versions of
-nuclei and its templates on a fresh Linux machine.
-
-To test with the real scanners, start the lab with
-`uv run python -m tests.lab`. Its nine services are HTTP, HTTPS, IIS, SSH,
-Redis, MySQL, Elasticsearch, the Docker API and SNMP. `examples/lab/` holds
-the matching scope file and policy.
-
-The suite covers the cases that cause false positives in a report. These are
-soft 404 filtering, OpenAPI base-path joining, refusal of redirects to hosts
-that are not targets, and SHA-1 signature detection. It also covers the
-failure paths. These are recovery of a truncated scan, resuming from a
-checkpoint, the circuit breaker, and the bounded cost of a dead model
-endpoint. The tests pass with and without the optional `anthropic` package.
+`tests/fixtures/lab-run/` is a complete lab run with real scanner output, for
+working on reports without running a scan. `bash scripts/cloud-setup.sh`
+installs nmap, sslscan and a pinned nuclei on a fresh Linux machine.
 
 ## Further work
 
-`docs/ROADMAP.md` lists the features worth adding in priority order, with the
-drawback of each. The first two are virtual-host enumeration and a diff
-between two runs.
+`docs/ROADMAP.md` lists what is worth adding next, in priority order, with
+the drawback of each. The first two items are virtual-host enumeration and a
+comparison between two runs.
 
 ## Legal
 
-Only scan systems you own or have permission to test. Scanning any other
-system is illegal in most jurisdictions.
+Only scan systems you own or have permission to test. Scanning anything else
+is illegal in most places.
