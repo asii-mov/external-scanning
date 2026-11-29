@@ -12,7 +12,7 @@
     "exclude": [],
     "domains": [],
     "host_count": 1,
-    "source_path": "examples/lab/scope.json"
+    "source_path": "examples/lab/scope.txt"
   },
   "policy": {
     "profile": "quick",

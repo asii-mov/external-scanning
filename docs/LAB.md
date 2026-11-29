@@ -18,7 +18,7 @@ which generates the self-signed certificate at startup.
 uv run python -m tests.lab
 
 # terminal 2: scan it
-uv run extscan run examples/lab/scope.json --policy examples/lab/policy.json
+uv run extscan run examples/lab/scope.txt --policy examples/lab/policy.json
 uv run extscan findings latest
 uv run extscan gaps latest
 ```
@@ -104,7 +104,7 @@ target needs:
   category, which keeps the run short. Add it back to test the production
   script set.
 
-`examples/lab/scope.json` sets `allow_private: true` (loopback is refused
+`examples/lab/scope.txt` sets `allow-private: yes` (loopback is refused
 otherwise). Don't copy that setting into a scope for an external scan.
 
 ## Things the lab surfaced

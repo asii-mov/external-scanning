@@ -1,9 +1,0 @@
-{
-  "engagement": "extscan local lab",
-  "client": "Local workstation (operator-owned)",
-
-  "targets": ["127.0.0.2/32"],
-  "exclude": [],
-  "max_hosts": 1,
-  "allow_private": true
-}

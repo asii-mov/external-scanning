@@ -36,7 +36,7 @@ class TestLabRunFixture(unittest.TestCase):
         self.assertEqual({d.stage for d in self.store.degradations()}, {"screenshot"})
 
     def test_report_rerenders_with_snmp_and_nuclei_findings(self):
-        scope = Scope.load(ROOT / "examples" / "lab" / "scope.json")
+        scope = Scope.load(ROOT / "examples" / "lab" / "scope.txt")
         (self.store.path / "report.md").unlink()
         with contextlib.redirect_stdout(io.StringIO()):
             pipeline.make_report(self.store, scope)

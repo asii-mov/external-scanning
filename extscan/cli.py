@@ -48,7 +48,7 @@ def _scope_for(store: Store, args) -> Scope:
     Re-reading from disk is deliberate: scope can legitimately change
     mid-run (a host gets excluded after its owner objects), and the
     enforcement must follow the current file, not a snapshot. A run started
-    from targets on the command line has its file at `<run>/scope.json`.
+    from targets on the command line has its file at `<run>/scope.txt`.
     """
     path = getattr(args, "scope", None) or store.meta().get("scope", {}).get("source_path")
     if not path:
@@ -551,12 +551,12 @@ EPILOG = """\
 quick start:
   extscan quick 203.0.113.10                  one address, common ports
   extscan standard 203.0.113.0/27             a range, the default depth
-  extscan aggressive targets.txt              every address in a file, all ports
+  extscan aggressive scope.txt                every address in a file, all ports
   extscan aggressive 203.0.113.0/27 --exclude 203.0.113.5
 
-A target is an IP address, a CIDR, a text file listing them (one per line),
-or a JSON scope file (see examples/scope.example.json). The report lands in
-runs/<run-id>/report.md.
+A target is an IP address, a CIDR, or a scope file: a text file with one
+target per line, plus optional settings such as `exclude: 203.0.113.5`
+(see examples/scope.example.txt). The report lands in runs/<run-id>/report.md.
 
 Only scan systems you are allowed to scan.
 """
@@ -603,10 +603,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_target_args(p, with_profile: bool):
         p.add_argument("targets", nargs="*", metavar="TARGET",
-                       help="IP address, CIDR, targets file (one per line) or "
-                            "JSON scope file; several may be given")
+                       help="IP address, CIDR, or scope file (a text file, one "
+                            "target per line); several may be given")
         p.add_argument("--scope", action="append", metavar="FILE",
-                       help="a scope or targets file; same as naming it as a TARGET")
+                       help="a scope file; same as naming it as a TARGET")
         p.add_argument("--exclude", action="append", metavar="IP|CIDR",
                        help="never touch this address or range (repeatable)")
         if with_profile:

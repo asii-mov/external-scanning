@@ -7,7 +7,7 @@ it finds, and writes a report.
 ```bash
 extscan quick 203.0.113.10              # one address, 25 common ports
 extscan standard 203.0.113.0/27         # a range, about 1100 ports
-extscan aggressive targets.txt          # every address in a file, all 65535 ports
+extscan aggressive scope.txt            # every address in a file, all 65535 ports
 ```
 
 extscan writes the report to `runs/<run-id>/report.md`. You do not need to
@@ -29,20 +29,21 @@ nothing. Without uv, run `python3 -m extscan` in place of `uv run extscan`.
 
 ### Targets
 
-A target is one of the four things below. You can give several in one command.
+A target is one of the three things below. You can give several in one command.
 
 | You type | Meaning |
 |---|---|
 | `203.0.113.10` | One address. |
 | `203.0.113.0/27` | A range of addresses. |
-| `targets.txt` | A text file with one address or range per line. `#` starts a comment. |
-| `scope.json` | A scope file. The section "Scope file" below describes it. |
+| `scope.txt` | A scope file, which is a text file with one address or range per line. |
 
 ```bash
 extscan standard 203.0.113.0/27 198.51.100.14 --exclude 203.0.113.5
 ```
 
-extscan does not accept host names as targets. Give the addresses.
+extscan does not accept host names as targets. Give the addresses. A scope
+file can hold more than addresses, and the section "Scope file" below
+describes it.
 
 ### Profiles
 
@@ -74,27 +75,43 @@ runs denial-of-service checks, tests credentials or exploits anything.
 
 ### Scope file
 
-A scope file is optional. You need one only for settings that a list of
-addresses cannot hold. `targets` is the only required key.
+A scope file is a text file. Each bare line is a target. You can add settings
+as `key: value` lines. `#` starts a comment.
 
-```jsonc
-{
-  "targets": ["203.0.113.0/27", "198.51.100.14"],
-  "exclude": ["203.0.113.5"],
-  "allow_hostnames": ["www.acme.example"],   // names extscan may send requests to
-  "domains": ["acme.example"],               // domains to enumerate and check in DNS
-  "engagement": "ACME perimeter Q4",         // the report title
-  "client": "ACME Corporation",
-  "max_hosts": 256
-}
+```text
+# ACME perimeter
+name: ACME perimeter Q4
+
+203.0.113.0/27
+198.51.100.14
+
+exclude: 203.0.113.5
+hostname: www.acme.example
+domain: acme.example
 ```
 
-`extscan standard scope.json` uses the file. `examples/scope.example.json` is a
-fuller example.
+```bash
+extscan standard scope.txt
+```
+
+Every setting is optional.
+
+| Setting | Effect |
+|---|---|
+| `name:` | Sets the label for the run and the report title. |
+| `client:` | Adds the client's name to the report. |
+| `exclude:` | extscan never touches this address or range. |
+| `hostname:` | Names a host extscan may send requests to. Its address must be a target. |
+| `domain:` | Names a domain to enumerate subdomains of and check in DNS. |
+| `max-hosts:` | Permits a target list of up to this many hosts. The default is 1024. |
+| `allow-private: yes` | Permits internal and loopback targets. |
+
+You can repeat `exclude:`, `hostname:` and `domain:`, or put several values on
+one line. `examples/scope.example.txt` is a fuller example.
 
 extscan checks the targets before it sends a packet. It rejects a malformed
 range. It refuses internal addresses unless you pass `--allow-private`. It
-refuses a target list larger than `max_hosts`. During the run it checks every
+refuses a target list larger than `max-hosts`. During the run it checks every
 request against the targets again. If a redirect or an API specification
 points at another host, extscan reports that host and does not contact it.
 
@@ -114,7 +131,7 @@ extscan resume latest                        # continue an interrupted run
 extscan runs these stages in order.
 
 1. `recon` enumerates subdomains and checks DNS. It runs only when the scope
-   file lists `domains`.
+   file has a `domain:` line.
 2. `discover` runs nmap over TCP and UDP.
 3. `probe` runs the checks that match each open service.
 4. `chase` resolves the leads that the probes raised. Chasing a lead can raise
@@ -197,7 +214,7 @@ scanning a real host.
 
 ```bash
 uv run python -m tests.lab                # terminal 1, Ctrl-C stops it
-uv run extscan run examples/lab/scope.json --policy examples/lab/policy.json   # terminal 2
+uv run extscan run examples/lab/scope.txt --policy examples/lab/policy.json   # terminal 2
 uv run extscan gaps latest
 ```
 
@@ -225,7 +242,7 @@ extscan report latest                # writes report.md, report.json and report/
 does the same as `extscan aggressive TARGET...`.
 
 When you start a run from addresses, extscan saves the targets to
-`runs/<run-id>/scope.json`. You can edit that file during the run, for example
+`runs/<run-id>/scope.txt`. You can edit that file during the run, for example
 to exclude a host. The next stage reads the edited file.
 
 ## Audit log
@@ -267,7 +284,7 @@ the paths of their output files.
 | Stage and check | What it covers |
 |---|---|
 | `discover` | nmap over TCP and UDP. It uses a SYN scan with root and a connect scan without. It detects services and versions, runs the `default`, `safe` and `vuln` script categories, and fingerprints the operating system. |
-| `discover`, host names | The host names nmap reported for each live target. extscan checks each one for dangling CNAME and MX records. It lists names under no `domains` entry in one informational finding. Skip the check with `dns.skip: ["host-names"]`. |
+| `discover`, host names | The host names nmap reported for each live target. extscan checks each one for dangling CNAME and MX records. It lists names under no `domain:` line in one informational finding. Skip the check with `dns.skip: ["host-names"]`. |
 | `probe`, `nuclei` | Templated web checks against every HTTP service found. |
 | `probe`, `http_fingerprint` | The root page, the server fingerprint, the security headers and about 23 disclosure paths. It filters out soft 404 pages. |
 | `probe`, `tls` | The certificate, its expiry, whether it is self-signed, and the TLS versions the server offers. |
@@ -277,7 +294,7 @@ the paths of their output files.
 | `probe`, `iis` | IIS and ASP.NET. It checks `trace.axd` and `elmah.axd`, WebDAV verbs, the 8.3 short-name oracle, verbose error pages, version headers and default content. |
 | `probe`, `sslscan` | TLS cipher suites. It flags RC4, 3DES and export suites, CRIME, and insecure renegotiation. It needs `sslscan`. |
 | `recon`, subdomains | Certificate transparency logs, `subfinder` and `amass`. extscan resolves each name. It scans a name that resolves to a target. It reports any other name and never contacts it. |
-| `recon`, DNS | For each `domains` entry, the built-in DNS client tries a zone transfer against each nameserver and walks NSEC records. It recognises NSEC3 and does not crack it. It flags takeover candidates from dangling CNAME, MX and NS records and from lame delegations. It only reports. The policy's `dns` section tunes or skips these checks. `subzones: true` also covers each delegated sub-zone, up to `max_subzones`. |
+| `recon`, DNS | For each `domain:` line, the built-in DNS client tries a zone transfer against each nameserver and walks NSEC records. It recognises NSEC3 and does not crack it. It flags takeover candidates from dangling CNAME, MX and NS records and from lame delegations. It only reports. The policy's `dns` section tunes or skips these checks. `subzones: true` also covers each delegated sub-zone, up to `max_subzones`. |
 | `chase`, `openapi` | Finds the specification and lists its operations. It flags operations that declare no authentication, and write operations first. It notes servers that are not targets. |
 | `chase`, `graphql` | Introspection, the schema size and whether mutations are exposed. |
 | `chase`, `api_endpoint` | Sends one GET to an operation documented as open and confirms that it is. |
@@ -381,15 +398,15 @@ file can change only the one that says so.
   tell a live credential from an expired one or a placeholder. Review and
   sanitise a report before you send it to anyone.
 - **DNS queries stay on the scope file's domains.** `Scope.assert_dns_name`
-  in `extscan/scope.py` checks every DNS query. The name must be a `domains`
-  entry or sit under one. extscan sends zone transfers and NSEC walks only to
+  in `extscan/scope.py` checks every DNS query. The name must be on a `domain:`
+  line or sit under one. extscan sends zone transfers and NSEC walks only to
   the zone's own nameservers. For a sub-zone, those are the nameservers its
   parent's referral names. When a CNAME, MX or NS record points outside the
   zone, extscan sends one A query through the resolver to see whether the
   name exists. It never contacts that name, never sends it HTTP and never
   tries to claim it. It sends only the QUERY opcode.
 - **A host name does not add its zone.** One kind of name passes that check
-  without a `domains` entry. It is a host name that nmap reported for a
+  without a `domain:` line. It is a host name that nmap reported for a
   target. extscan asks the resolver for its A and MX records and nothing
   else. It never looks up the zone's nameservers, asks them for a transfer or
   walks the zone.

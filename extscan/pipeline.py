@@ -42,7 +42,7 @@ def init_run(runs_dir: str, scope: Scope, policy: Policy,
     if not scope.source_path:
         # Targets came from the command line. Later stages re-read the scope
         # from disk, so give them a file -- one the operator can edit mid-run.
-        scope.save(store.path / "scope.json")
+        scope.save(store.path / "scope.txt")
     if argv is not None:
         audit.invocation(store.path, argv, __version__)
     audit.log_to(store.path, "run.create", run_id=store.run_id, profile=policy.profile,
@@ -251,7 +251,7 @@ def recon(store: Store, scope: Scope, policy: Policy, runner: Runner) -> dict:
     worth scanning. Out-of-scope names are reported and never touched.
     """
     if not scope.domains:
-        print("  no `domains` in the scope file; nothing to enumerate")
+        print("  no `domain:` lines in the scope file; nothing to enumerate")
         print("  (add e.g. \"domains\": [\"example.com\"] to enable this stage)")
         return {"domains": 0}
 

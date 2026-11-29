@@ -27,7 +27,7 @@ else
     (uv run --locked python -m tests.lab > /out/lab.log 2>&1 &)
     sleep 5
     uv run --locked extscan --runs-dir /out/runs run \
-      examples/lab/scope.json --policy examples/lab/policy.json > /out/run.log 2>&1
+      examples/lab/scope.txt --policy examples/lab/policy.json > /out/run.log 2>&1
     { echo "nmap: $(nmap --version | head -1)"
       echo "sslscan: $(sslscan --version 2>&1 | head -1)"
       echo "nuclei: $(nuclei -version 2>&1 | grep -i "engine version")"

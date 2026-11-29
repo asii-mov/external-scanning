@@ -37,7 +37,7 @@ class _VaultCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         shutil.copytree(FIXTURE, self.tmp / "run")
         self.store = Store(self.tmp / "run")
-        self.scope = Scope.load(ROOT / "examples" / "lab" / "scope.json")
+        self.scope = Scope.load(ROOT / "examples" / "lab" / "scope.txt")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)

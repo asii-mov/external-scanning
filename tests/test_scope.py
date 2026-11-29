@@ -59,7 +59,7 @@ class TestScopeLoading(unittest.TestCase):
     def test_refuses_private_range_unless_opted_in(self):
         with self.assertRaises(ScopeError) as cm:
             Scope.load(write_scope(targets=["10.0.0.0/24"]))
-        self.assertIn("allow_private", str(cm.exception))
+        self.assertIn("allow-private", str(cm.exception))
         # Explicit opt-in is honoured.
         scope = Scope.load(write_scope(targets=["10.0.0.0/30"], allow_private=True))
         self.assertTrue(scope.contains("10.0.0.1"))
@@ -162,7 +162,7 @@ class TestScopeFromCommandLine(unittest.TestCase):
         self.assertEqual(scope.hosts(), ["203.0.113.10"])
         self.assertFalse(scope.contains("203.0.113.9"))
 
-    def test_targets_file_with_comments(self):
+    def test_scope_file_with_comments(self):
         path = self.tmp / "targets.txt"
         path.write_text("# perimeter\n203.0.113.10  # web\n\n198.51.100.14, 198.51.100.15\n")
         scope = Scope.from_specs([str(path)])
@@ -217,9 +217,81 @@ class TestScopeFromCommandLine(unittest.TestCase):
 
     def test_saved_scope_round_trips(self):
         scope = Scope.from_specs(["203.0.113.8/30"], exclude=["203.0.113.9"], name="edge")
-        scope.save(self.tmp / "scope.json")
+        scope.save(self.tmp / "scope.txt")
         again = Scope.load(scope.source_path)
-        self.assertEqual(again.to_file_dict(), scope.to_file_dict())
+        self.assertEqual(again.to_text(), scope.to_text())
+        self.assertEqual((again.engagement, again.targets, again.exclude),
+                         ("edge", ["203.0.113.8/30"], ["203.0.113.9"]))
+
+
+class TestScopeTextFile(unittest.TestCase):
+    def load(self, text: str, name: str = "scope.txt") -> Scope:
+        path = Path(tempfile.mkdtemp()) / name
+        path.write_text(text)
+        return Scope.load(path)
+
+    def test_targets_and_settings(self):
+        scope = self.load("""
+            # ACME
+            name: ACME perimeter Q4
+            client: ACME Corporation
+
+            203.0.113.0/27
+            198.51.100.14
+
+            exclude: 203.0.113.5, 203.0.113.6
+            Hostname: WWW.acme.example
+            domain: acme.example.   # trailing dot is dropped
+            max-hosts: 256
+        """)
+        self.assertEqual(scope.engagement, "ACME perimeter Q4")
+        self.assertEqual(scope.client, "ACME Corporation")
+        self.assertEqual(scope.targets, ["203.0.113.0/27", "198.51.100.14"])
+        self.assertEqual(scope.exclude, ["203.0.113.5", "203.0.113.6"])
+        self.assertEqual(scope.allow_hostnames, ["www.acme.example"])
+        self.assertEqual(scope.domains, ["acme.example"])
+        self.assertEqual(scope.max_hosts, 256)
+        self.assertFalse(scope.contains("203.0.113.5"))
+
+    def test_only_targets_are_required(self):
+        scope = self.load("203.0.113.7\n", name="perimeter.txt")
+        self.assertEqual(scope.hosts(), ["203.0.113.7"])
+        self.assertEqual(scope.engagement, "perimeter")   # named after the file
+
+    def test_ipv6_target_is_not_taken_for_a_setting(self):
+        scope = self.load("2001:db8::1\nfe80::1\nallow-private: yes\n")
+        self.assertEqual(scope.targets, ["2001:db8::1", "fe80::1"])
+
+    def test_allow_private_setting(self):
+        self.assertTrue(self.load("127.0.0.2\nallow-private: yes\n").contains("127.0.0.2"))
+        with self.assertRaises(ScopeError):
+            self.load("127.0.0.2\nallow-private: no\n")
+
+    def test_unknown_setting_names_the_line(self):
+        with self.assertRaises(ScopeError) as cm:
+            self.load("203.0.113.7\nexclued: 203.0.113.5\n")
+        self.assertIn("line 2", str(cm.exception))
+        self.assertIn("exclude", str(cm.exception))     # lists the real settings
+
+    def test_host_name_as_target_is_refused(self):
+        with self.assertRaises(ScopeError) as cm:
+            self.load("www.acme.example\n")
+        self.assertIn("hostname:", str(cm.exception))
+
+    def test_bad_setting_values_are_refused(self):
+        for line in ("max-hosts: lots", "allow-private: maybe", "exclude: nonsense"):
+            with self.assertRaises(ScopeError, msg=line):
+                self.load(f"203.0.113.7\n{line}\n")
+
+    def test_example_files_load(self):
+        root = Path(__file__).resolve().parent.parent / "examples"
+        example = Scope.load(root / "scope.example.txt")
+        self.assertEqual(example.domains, ["acme.example"])
+        self.assertEqual(example.max_hosts, 256)
+        self.assertEqual(Scope.load(root / "lab" / "scope.txt").hosts(), ["127.0.0.2"])
+
+    def test_json_scope_file_still_loads(self):
+        self.assertEqual(Scope.load(write_scope()).targets, ["203.0.113.0/29"])
 
 
 

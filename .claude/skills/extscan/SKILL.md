@@ -15,8 +15,9 @@ Everything lives in a run directory as JSON. Read it, reason about it, act.
 ## Before anything runs
 
 **Only scan targets the user gives you.** A target is an IP address, a CIDR,
-a text file of them, or a JSON scope file (`examples/scope.example.json`,
-needed only for excludes, allowed host names or domains to enumerate). Never
+or a scope file. A scope file is plain text with one target per line, plus
+optional `exclude:`, `hostname:` and `domain:` lines
+(`examples/scope.example.txt`). Never
 add a target yourself, including one that scanner output points at.
 
 Everything the run does is recorded in `runs/<run>/audit.jsonl`: who invoked
@@ -28,7 +29,7 @@ difference between scanning 14 hosts and scanning someone else's network.
 
 ```bash
 extscan doctor                                   # what is installed
-extscan init 203.0.113.0/27 --profile standard     # or a targets/scope file
+extscan init 203.0.113.0/27 --profile standard     # or a scope file
 ```
 
 Profiles: `quick` (top ports, medium+ severity), `standard`, `aggressive`

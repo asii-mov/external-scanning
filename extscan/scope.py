@@ -2,7 +2,7 @@
 
 Two jobs here, and the second is the one that matters once the pipeline starts
 looping. First, turn what the operator typed (addresses, CIDRs, a targets
-file, a JSON scope file) into a checked target list. Second, re-check every
+file, a scope file) into a checked target list. Second, re-check every
 single target immediately before it is touched -- including targets derived
 from tool output.
 
@@ -63,27 +63,100 @@ def is_internal_address(address: str) -> bool:
 
 DEFAULT_MAX_HOSTS = 1024
 
-# The keys a JSON scope file may carry. Anything else is a typo worth
-# reporting, except `//comment` keys and the `authorization` block that
-# older scope files had, which is ignored.
-_SCOPE_KEYS = {"engagement", "client", "targets", "exclude", "allow_hostnames",
-               "domains", "max_hosts", "allow_private"}
-_IGNORED_KEYS = {"authorization"}
+# A scope file is plain text. A bare line is a target; a `key: value` line is
+# a setting. These are the settings, with the spellings accepted for each.
+_LIST_SETTINGS = {
+    "exclude": "exclude", "excludes": "exclude",
+    "hostname": "allow_hostnames", "hostnames": "allow_hostnames",
+    "domain": "domains", "domains": "domains",
+}
+_VALUE_SETTINGS = {
+    "name": "engagement", "engagement": "engagement", "client": "client",
+    "max-hosts": "max_hosts", "max_hosts": "max_hosts",
+    "allow-private": "allow_private", "allow_private": "allow_private",
+}
+SETTINGS_HELP = "name, client, exclude, hostname, domain, max-hosts, allow-private"
+
+# Scope files used to be JSON. A `.json` file still loads, with these keys.
+# `//comment` keys and the old `authorization` block are ignored.
+_JSON_KEYS = {"engagement", "client", "targets", "exclude", "allow_hostnames",
+              "domains", "max_hosts", "allow_private"}
+_JSON_IGNORED = {"authorization"}
 
 
-def _read_targets_file(path: Path) -> list[str]:
-    """A plain targets file: addresses or CIDRs separated by newlines, spaces
-    or commas. `#` starts a comment."""
+def _words(value: str) -> list[str]:
+    return value.replace(",", " ").split()
+
+
+def _is_network(text: str) -> bool:
     try:
-        text = path.read_text()
-    except UnicodeDecodeError as exc:
-        raise ScopeError(f"targets file {path} is not text: {exc}") from exc
-    out: list[str] = []
-    for line in text.splitlines():
-        out += line.split("#", 1)[0].replace(",", " ").split()
-    if not out:
-        raise ScopeError(f"targets file {path} lists no targets")
-    return out
+        ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def _parse_scope_text(text: str, where: str) -> dict:
+    """Parse a scope file into the fields of a Scope.
+
+        # ACME perimeter
+        name: ACME perimeter Q4
+        203.0.113.0/27
+        198.51.100.14
+        exclude: 203.0.113.5
+        domain: acme.example
+
+    `#` starts a comment. Several values may share a line, separated by
+    spaces or commas. An IPv6 address has colons too, so a line is read as a
+    setting only when it starts with a known setting name.
+    """
+    data: dict = {"targets": [], "exclude": [], "allow_hostnames": [], "domains": []}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, colon, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if colon and key in _LIST_SETTINGS:
+            data[_LIST_SETTINGS[key]] += _words(value)
+        elif colon and key in _VALUE_SETTINGS:
+            field_name = _VALUE_SETTINGS[key]
+            if field_name == "max_hosts":
+                if not value.isdigit():
+                    raise ScopeError(f"{where} line {number}: max-hosts needs a number, "
+                                     f"not {value!r}")
+                data[field_name] = int(value)
+            elif field_name == "allow_private":
+                if value.lower() not in ("yes", "no", "true", "false"):
+                    raise ScopeError(f"{where} line {number}: allow-private is yes or no, "
+                                     f"not {value!r}")
+                data[field_name] = value.lower() in ("yes", "true")
+            else:
+                data[field_name] = value
+        else:
+            for word in _words(line):
+                if not _is_network(word):
+                    raise ScopeError(
+                        f"{where} line {number}: {word!r} is not an IP address, a CIDR "
+                        f"or a setting. Settings are `key: value` lines: {SETTINGS_HELP}. "
+                        "A host name goes on a `hostname:` or `domain:` line.")
+                data["targets"].append(word)
+    return data
+
+
+def _load_json(text: str, p: Path) -> dict:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ScopeError(f"scope file {p} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ScopeError(f"scope file {p} must be a JSON object with a `targets` list")
+    unknown = sorted(k for k in data
+                     if k not in _JSON_KEYS | _JSON_IGNORED and not k.startswith("//"))
+    if unknown:
+        raise ScopeError(f"{p} has unknown key(s): {', '.join(unknown)}. "
+                         f"Known keys: {', '.join(sorted(_JSON_KEYS))}")
+    return data
 
 
 @dataclass
@@ -100,21 +173,16 @@ class Scope:
 
     @classmethod
     def load(cls, path: str | Path) -> Scope:
-        """Load a JSON scope file. Only `targets` is required."""
+        """Load a scope file: targets one per line, plus `key: value` settings."""
         p = Path(path)
         if not p.exists():
             raise ScopeError(f"scope file not found: {p}")
         try:
-            data = json.loads(p.read_text())
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ScopeError(f"scope file {p} is not valid JSON: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ScopeError(f"scope file {p} must be a JSON object with a `targets` list")
-        unknown = sorted(k for k in data
-                         if k not in _SCOPE_KEYS | _IGNORED_KEYS and not k.startswith("//"))
-        if unknown:
-            raise ScopeError(f"{p} has unknown key(s): {', '.join(unknown)}. "
-                             f"Known keys: {', '.join(sorted(_SCOPE_KEYS))}")
+            text = p.read_text()
+        except UnicodeDecodeError as exc:
+            raise ScopeError(f"scope file {p} is not text: {exc}") from exc
+        data = _load_json(text, p) if p.suffix.lower() == ".json" else \
+            _parse_scope_text(text, str(p))
         if not data.get("targets"):
             raise ScopeError(f"{p} lists no targets")
         scope = cls(
@@ -137,37 +205,33 @@ class Scope:
                    max_hosts: int | None = None) -> Scope:
         """Build a scope from what was typed on the command line.
 
-        Each spec is an address (`203.0.113.10`), a CIDR (`203.0.113.0/27`),
-        a targets file (one per line) or a JSON scope file. They combine. A
-        single JSON scope file with nothing added keeps its `source_path`, so
-        later stages re-read it and follow edits; anything else has no file
-        until the run directory saves one.
+        Each spec is an address (`203.0.113.10`), a CIDR (`203.0.113.0/27`)
+        or a scope file. They combine. A single scope file with nothing added
+        keeps its `source_path`, so later stages re-read it and follow edits;
+        anything else has no file until the run directory saves one.
         """
         if not specs:
-            raise ScopeError("no targets given: pass an address, a CIDR, or a targets file")
+            raise ScopeError("no targets given: pass an address, a CIDR, or a scope file")
         scope = cls()
         loaded: list[Scope] = []
         for spec in specs:
             path = Path(spec)
             if path.is_file():
-                if path.suffix.lower() == ".json":
-                    other = Scope.load(path)
-                    loaded.append(other)
-                    scope.targets += other.targets
-                    scope.exclude += other.exclude
-                    scope.allow_hostnames += other.allow_hostnames
-                    scope.domains += other.domains
-                    scope.allow_private = scope.allow_private or other.allow_private
-                else:
-                    scope.targets += _read_targets_file(path)
+                other = Scope.load(path)
+                loaded.append(other)
+                scope.targets += other.targets
+                scope.exclude += other.exclude
+                scope.allow_hostnames += other.allow_hostnames
+                scope.domains += other.domains
+                scope.allow_private = scope.allow_private or other.allow_private
                 continue
             try:
                 ipaddress.ip_network(spec, strict=False)
             except ValueError:
                 raise ScopeError(
                     f"{spec!r} is not an IP address, a CIDR, or a file that exists. "
-                    "Host names are not scan targets: give the addresses, and list "
-                    "names under `allow_hostnames` or `domains` in a JSON scope file."
+                    "Host names are not scan targets: give the addresses, and put "
+                    "names on `hostname:` or `domain:` lines in a scope file."
                 ) from None
             scope.targets.append(spec)
         untouched = (len(specs) == 1 and len(loaded) == 1 and not exclude and not name
@@ -176,6 +240,8 @@ class Scope:
             return loaded[0]
         scope.targets = list(dict.fromkeys(scope.targets))
         scope.exclude = list(dict.fromkeys(scope.exclude + list(exclude or [])))
+        scope.allow_hostnames = list(dict.fromkeys(scope.allow_hostnames))
+        scope.domains = list(dict.fromkeys(scope.domains))
         scope.allow_private = scope.allow_private or allow_private
         if max_hosts is not None:
             scope.max_hosts = max_hosts
@@ -188,18 +254,27 @@ class Scope:
         scope.validate()
         return scope
 
-    def to_file_dict(self) -> dict:
-        """The JSON scope file equivalent of this scope."""
-        return {
-            "engagement": self.engagement, "client": self.client,
-            "targets": self.targets, "exclude": self.exclude,
-            "allow_hostnames": self.allow_hostnames, "domains": self.domains,
-            "max_hosts": self.max_hosts, "allow_private": self.allow_private,
-        }
+    def to_text(self) -> str:
+        """This scope as a scope file."""
+        lines = ["# extscan scope file. A bare line is a target. `key: value` lines are",
+                 f"# settings: {SETTINGS_HELP}.", ""]
+        if self.engagement:
+            lines.append(f"name: {self.engagement}")
+        if self.client:
+            lines.append(f"client: {self.client}")
+        lines += ["", *self.targets, ""]
+        lines += [f"exclude: {t}" for t in self.exclude]
+        lines += [f"hostname: {h}" for h in self.allow_hostnames]
+        lines += [f"domain: {d}" for d in self.domains]
+        if self.max_hosts != DEFAULT_MAX_HOSTS:
+            lines.append(f"max-hosts: {self.max_hosts}")
+        if self.allow_private:
+            lines.append("allow-private: yes")
+        return "\n".join(lines).rstrip() + "\n"
 
     def save(self, path: str | Path) -> None:
-        """Write this scope as a JSON scope file and make it the source."""
-        Path(path).write_text(json.dumps(self.to_file_dict(), indent=2) + "\n")
+        """Write this scope as a scope file and make it the source."""
+        Path(path).write_text(self.to_text())
         self.source_path = str(path)
 
     def validate(self) -> None:
@@ -215,13 +290,13 @@ class Scope:
                     raise ScopeError(
                         f"target {net} is internal/loopback address space. On an "
                         "external scan that usually means a typo. If you mean it, "
-                        "pass --allow-private (or set `allow_private` in the scope file)."
+                        "pass --allow-private (or put `allow-private: yes` in the scope file)."
                     )
         n = self.host_count()
         if n > self.max_hosts:
             raise ScopeError(
                 f"scope expands to {n} hosts, over max_hosts={self.max_hosts}. "
-                "Pass --max-hosts (or set `max_hosts` in the scope file) "
+                "Pass --max-hosts (or put `max-hosts: N` in the scope file) "
                 "to raise it deliberately, or narrow the targets."
             )
 
