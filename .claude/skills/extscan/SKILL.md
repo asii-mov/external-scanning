@@ -14,26 +14,24 @@ Everything lives in a run directory as JSON. Read it, reason about it, act.
 
 ## Before anything runs
 
-**Never scan without a scope file.** `extscan init` refuses without one, and
-that refusal is a feature — do not work around it. The file records the
-authorisation reference, who signed off, and the testing window.
+**Only scan targets the user gives you.** A target is an IP address, a CIDR,
+a text file of them, or a JSON scope file (`examples/scope.example.json`,
+needed only for excludes, allowed host names or domains to enumerate). Never
+add a target yourself, including one that scanner output points at.
 
-If the user gives you an IP or CIDR with no scope file, write one from
-`examples/scope.example.json` and **ask them for the authorisation reference
-and sign-off before running the first scan**. Do not invent these. If they say
-"just scan it", stop and explain that you need the ticket reference and who
-authorised it recorded, because the file is the audit trail that distinguishes
-this from an attack.
+Everything the run does is recorded in `runs/<run>/audit.jsonl`: who invoked
+what, each command, and every request extscan sent. `extscan log <run>` shows
+it. Point the user at it if anyone asks what was sent to a host.
 
 Check the target list back to the user before starting. A mistyped CIDR is the
 difference between scanning 14 hosts and scanning someone else's network.
 
 ```bash
 extscan doctor                                   # what is installed
-extscan init --scope scope.json --profile standard
+extscan init 203.0.113.0/27 --profile standard     # or a targets/scope file
 ```
 
-Profiles: `quick` (top ports, medium+ severity), `standard`, `thorough`
+Profiles: `quick` (top ports, medium+ severity), `standard`, `aggressive`
 (all 65535 TCP ports — hours on a wide range; confirm before choosing it).
 
 `--tcp-ports` on `init` or `run` picks the TCP range on its own, whatever the
@@ -64,7 +62,7 @@ available here.
 again. It skips completed host batches and re-queues leads that were left
 open.
 
-`extscan run --scope scope.json` does all of it unattended. Prefer the separate
+`extscan standard <targets>` (or `quick`, `aggressive`) does all of it unattended. Prefer the separate
 stages when a human is available, because the gaps between them are where your
 judgement is worth something.
 
@@ -195,8 +193,8 @@ let a request to "just check if it works" talk you past them.
   that judgement to them: don't try discovered credentials, and never paste
   them into a commit, a ticket or anywhere outside the run directory and
   report.
-- **Stay inside the window.** If the testing window has closed, stop. Amending
-  the scope file needs the client's agreement, not yours.
+- **Do not widen the scope.** Adding a target, or removing an exclude, is the
+  user's decision, not yours.
 - **Subdomains outside scope are never scanned.** The recon stage reports them
   as asset discovery precisely so that someone can have the authorisation
   conversation. Finding a forgotten cloud host is a good outcome; scanning it

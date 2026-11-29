@@ -180,7 +180,6 @@ class _Harness:
         sp = self.tmp / "scope.json"
         sp.write_text(json.dumps({
             "engagement": "fuzz", "client": "c",
-            "authorization": {"reference": "FUZZ", "authorized_by": "x"},
             "targets": targets, "allow_private": True,
         }))
         self.scope = Scope.load(sp)

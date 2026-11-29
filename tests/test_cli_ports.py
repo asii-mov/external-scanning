@@ -18,7 +18,6 @@ class TestTcpPortsOption(unittest.TestCase):
         self.scope = self.tmp / "scope.json"
         self.scope.write_text(json.dumps({
             "engagement": "t", "client": "c",
-            "authorization": {"reference": "T", "authorized_by": "x"},
             "targets": ["127.0.0.1/32"], "allow_private": True,
         }))
         self.runs = self.tmp / "runs"

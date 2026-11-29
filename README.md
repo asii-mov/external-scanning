@@ -1,23 +1,118 @@
 # extscan
 
-Orchestrated external attack-surface scanning for **authorised** security
-assessments.
+External attack-surface scanner. Give it addresses; it runs nmap, checks each
+open service with the right tool, follows up what it finds, and writes a
+report.
 
-The problem this solves: you feed an IP or subnet into nmap, then the team
-works through each open port by hand. The port-by-port part is mechanical —
-run the right tool at the right service, read the output, decide whether to dig
-further — and it eats the time that should go on the findings that actually
-need a human.
+```bash
+extscan quick 203.0.113.10              # one address, 25 common ports, minutes
+extscan standard 203.0.113.0/27         # a range, ~1100 ports, every check
+extscan aggressive targets.txt          # every address in a file, all 65535 ports
+```
 
-extscan automates the mechanical half and is explicit about where the other
-half begins. Every report ends with a **manual review queue**: the things
-automation proved are exposed but cannot judge, each with the specific question
-an auditor needs to answer.
+The report lands in `runs/<run-id>/report.md`. That is the whole interface for
+most uses. Nothing needs configuring first.
+
+## Quick start
+
+```bash
+git clone <this repo> && cd external-scanning
+uv sync                                  # or skip uv: python3 -m extscan ...
+uv run extscan doctor                    # which scanners are installed, how to get the rest
+uv run extscan --dry-run quick 203.0.113.10    # print every command, send nothing
+uv run extscan quick 203.0.113.10
+```
+
+### Targets
+
+A target is any of these, and you can give several:
+
+| You type | Meaning |
+|---|---|
+| `203.0.113.10` | one address |
+| `203.0.113.0/27` | a range |
+| `targets.txt` | a text file of addresses and ranges, one per line, `#` for comments |
+| `scope.json` | a JSON scope file, for the extras below |
+
+```bash
+extscan standard 203.0.113.0/27 198.51.100.14 --exclude 203.0.113.5
+```
+
+Host names are not targets. Give the addresses.
+
+### How hard to scan
+
+| Command | TCP ports | Depth | Time |
+|---|---|---|---|
+| `quick` | 25 common ports | medium+ severity web checks | minutes |
+| `standard` | ~1100 ports | every check | tens of minutes per host |
+| `aggressive` | all 65535 | every check, deeper follow-up | hours on a wide range |
+
+`aggressive` means wider and deeper, not riskier. Every profile is read-only:
+no denial of service, no credential testing, no exploitation.
+
+### Options you might want
+
+| Option | Does |
+|---|---|
+| `--exclude 203.0.113.5` | never touch this address or range (repeatable) |
+| `--tcp-ports all\|top\|quick\|22,80,8000-8100` | pick the TCP ports, whatever the profile |
+| `--allow-private` | permit internal and loopback targets, refused by default as a likely typo |
+| `--max-hosts N` | allow a scope of more than 1024 hosts |
+| `--name "edge review"` | label for the run and the report title |
+| `--policy file.json` | change rates, tools or the model; see `examples/policy.gentle.json` |
+| `--dry-run` | print every command, send no packets |
+
+`extscan <command> --help` lists the rest.
+
+### Scope file (optional)
+
+Only needed for things a list of addresses cannot say. Only `targets` is
+required:
+
+```jsonc
+{
+  "targets": ["203.0.113.0/27", "198.51.100.14"],
+  "exclude": ["203.0.113.5"],
+  "allow_hostnames": ["www.acme.example"],   // names extscan may send requests to
+  "domains": ["acme.example"],               // enumerate subdomains and check DNS
+  "engagement": "ACME perimeter Q4",         // report title
+  "client": "ACME Corporation",
+  "max_hosts": 256
+}
+```
+
+`extscan standard scope.json` uses it. See `examples/scope.example.json`.
+
+Whatever the targets came from, they are checked before a packet is sent: a
+malformed range fails, internal address space is refused without
+`--allow-private`, and a scope over `max_hosts` is refused. Then every request
+is checked against the targets again, so a redirect or an API spec that
+points somewhere else is reported, not followed.
+
+### After the scan
+
+```bash
+extscan findings latest --severity medium    # what was found
+extscan gaps latest                          # what did NOT get checked
+extscan log latest                           # every action taken, in order
+extscan resume latest                        # carry on an interrupted run
+```
+
+`latest` is the newest run; a run id works too.
+
+## How it works
 
 ```
-scope → discover (nmap TCP+UDP) → probe (per-service) → chase (follow-ups) → triage → report
-                                         ↑_______________________|  bounded loop
+targets → discover (nmap TCP+UDP) → probe (per-service) → chase (follow-ups) → triage → report
+                                          ↑_______________________|  bounded loop
 ```
+
+The port-by-port part of an assessment is mechanical: run the right tool at
+the right service, read the output, decide whether to dig further. extscan
+automates that half and is explicit about where the other half begins. Every
+report ends with a **manual review queue**: the things automation proved are
+exposed but cannot judge, each with the question a person needs to answer.
 
 ## Why it is built this way
 
@@ -42,14 +137,7 @@ Bounded by depth so it terminates.
 
 ## Install
 
-```bash
-git clone <this repo> && cd external-scanning
-uv sync                   # dev environment (ruff, pytest)
-uv run extscan doctor     # check external tools
-
-# or without uv -- there are no runtime dependencies:
-python3 -m extscan doctor
-```
+No runtime dependencies beyond Python 3.10+. `uv sync` is for the dev tools.
 
 Optional model-assisted analysis needs one extra:
 
@@ -85,58 +173,28 @@ the same in a report:
 sudo .venv/bin/extscan discover <run> --udp-only   # clears the gap once UDP has run
 ```
 
-## Try it on the lab first
+## Try it on the lab
 
-The repo ships a lab: deliberately exposed services on `127.0.0.2`, with a
-scope file that authorises only that address. It is the way to see a full
-run, report and coverage gaps before you have a signed scope.
+The repo ships a lab: deliberately exposed services on `127.0.0.2`. It shows a
+full run, report and coverage gaps without touching anything real.
 
 ```bash
 uv run python -m tests.lab                # terminal 1, Ctrl-C to stop
-uv run extscan run --scope examples/lab/scope.json --policy examples/lab/policy.json   # terminal 2
+uv run extscan run examples/lab/scope.json --policy examples/lab/policy.json   # terminal 2
 uv run extscan gaps latest
 ```
 
 About 8 minutes with nuclei. `docs/LAB.md` lists what each service should
 produce.
 
-## Authorisation is mandatory
+## Stage by stage
 
-extscan will not scan anything without a scope file recording who authorised
-the work. This is not a formality: it is the artefact that distinguishes an
-audit from an attack, and the thing you want on file if a client's SOC asks
-what hit them.
-
-```jsonc
-{
-  "engagement": "ACME external perimeter review Q4",
-  "client": "ACME Corporation",
-  "authorization": {
-    "reference": "SOW-2026-114 / JIRA SEC-1423",     // required
-    "authorized_by": "jane.doe@acme.example (CISO)",  // required
-    "window_start": "2026-10-20T00:00:00Z",
-    "window_end": "2026-10-31T23:59:59Z",
-    "notes": "External perimeter only. No DoS. No credential testing."
-  },
-  "targets": ["203.0.113.0/27", "198.51.100.14"],
-  "exclude": ["203.0.113.5"],
-  "max_hosts": 256
-}
-```
-
-Enforced at load: malformed CIDRs fail before a packet is sent, internal
-address space (RFC 1918, loopback, link-local, CGNAT) is refused unless
-`allow_private` is set, a scope that expands past `max_hosts` is refused, and
-scanning outside the testing window stops the run.
-
-See `examples/scope.example.json`. Copy it and set the window to the dates
-the client agreed; `--dry-run` checks the window too.
-
-## Use
+The one-line commands run every stage. To stop between stages, look at what
+is open and decide what to do next, run them yourself:
 
 ```bash
-extscan init --scope scope.json --profile standard
-extscan recon latest                 # subdomains and DNS checks (needs scope.domains)
+extscan init 203.0.113.0/27          # create the run, scan nothing (--profile to change depth)
+extscan recon latest                 # subdomains and DNS checks (needs `domains` in a scope file)
 extscan discover latest              # nmap TCP + UDP, in checkpointed batches
 extscan services latest              # what is open
 extscan probe latest                 # nuclei + per-service probes
@@ -144,23 +202,46 @@ extscan leads latest                 # what is worth a closer look
 extscan chase latest --rounds 2      # resolve the follow-ups
 extscan screenshot latest            # headless Chromium, every request scope-checked
 extscan report latest                # report.md, report.json, report/ (Obsidian vault)
-extscan gaps latest                  # what did NOT get checked
 ```
 
-Interrupted? `extscan resume latest` continues from the last checkpoint.
+`extscan run TARGET... --profile aggressive` is the same as
+`extscan aggressive TARGET...`.
 
-Or unattended: `extscan run --scope scope.json`
+A run started from addresses keeps its target list in
+`runs/<run-id>/scope.json`. Edit it mid-run (to exclude a host, say) and the
+next stage follows the edit.
 
-`--dry-run` prints every command without sending a packet. Worth doing on a new
-engagement before the real thing.
+## Audit log
 
-Profiles: `quick`, `standard`, `thorough` (all 65535 TCP ports — hours on a
-wide range). To choose the TCP ports on their own, pass `--tcp-ports` to
-`init` or `run`: `all` (1-65535), `top` (the standard list), `quick` (25
-common ports), or a list such as `22,80,8000-8100`. Override anything else
-with a policy file; see
-`examples/policy.gentle.json` for a rate-limited configuration suitable for
-fragile infrastructure.
+Every run keeps `runs/<run-id>/audit.jsonl`: one timestamped line per action,
+so you can say exactly what was sent, to whom, and when.
+
+| Action | Recorded |
+|---|---|
+| `cli.invoke` | the command line, OS user, machine, working directory, extscan version |
+| `run.create` | targets, excludes, profile, ports |
+| `stage.start`, `stage.end` | each stage, its duration, whether it failed |
+| `command` | every external command (nmap, nuclei, sslscan...): argv, exit code, duration |
+| `http.request` | every HTTP request extscan sends: method, URL, status or error, redirect target |
+| `tls.inspect`, `snmp.query`, `dns.query`, `dns.resolve` | every TLS, SNMP and DNS exchange, with the server asked |
+| `browser.request`, `browser.blocked` | each request the screenshot browser made or was refused |
+| `llm.request` | each model call: provider, model, how much was sent |
+| `scope.refused` | every target extscan declined to touch, and why it came up |
+
+```bash
+extscan log latest                           # the whole timeline
+extscan log latest --action http --grep 203.0.113.10
+extscan log latest --action scope.refused
+extscan --json log latest --tail 50
+```
+
+The log is append-only and covers later commands on the same run (`resume`,
+`note`, `resolve`). Commands that only read a run are not logged. A dry run
+is logged too, with its commands marked as not executed. Requests made inside
+nmap, nuclei and sslscan are not itemised: the log has their full command
+lines, and their own output is under `raw/`.
+
+`commands.jsonl` holds the same external commands with their output paths.
 
 ## What it checks
 
@@ -255,7 +336,7 @@ Deliberate, tested, and not configurable away:
   `default-login` and `creds-stuffing` templates are excluded), no SNMP SET, no
   writes to discovered services, no exploitation. Where impact cannot be
   established without going further, the finding says so and asks a human.
-- **Scope re-checked per request.** Leads come from scanner output, HTTP
+- **Targets re-checked per request.** Leads come from scanner output, HTTP
   redirects and OpenAPI `servers` blocks — all controlled by the target. A host
   that redirects to `169.254.169.254` gets refused, recorded as a finding, and
   not followed.
@@ -292,15 +373,15 @@ Deliberate, tested, and not configurable away:
 - **Screenshots stay in scope.** The browser's every request, subresources and
   each redirect hop included, is scope-checked before it is sent. Off-scope
   requests are blocked and listed in the caption.
-- **Full audit trail.** Every command, exit code and timing in
-  `commands.jsonl`, summarised in the report so a client can reproduce any
-  finding.
+- **Full audit trail.** Every command and every request in `audit.jsonl`
+  (see [Audit log](#audit-log)), with the commands summarised in the report so
+  any finding can be reproduced.
 
 ## Reports
 
 `report.md` for people, `report.json` for tooling. Structure:
 
-1. **Authorisation and scope** — what was agreed, by whom, when
+1. **Scope** — what was scanned and what was excluded
 2. **Summary** — counts by severity
 3. **Manual review queue** — the handover from automation to auditor, ordered,
    each item naming the decision required
@@ -314,8 +395,8 @@ Deliberate, tested, and not configurable away:
 `report/` is the same run as an Obsidian vault, written as a pentest
 narrative. Open the folder in Obsidian and start at `00 Summary.md`:
 
-- **00 Summary** tells the story in the order the work happened: scope and
-  authorisation, discovery (with the nmap commands as run), each service
+- **00 Summary** tells the story in the order the work happened: scope,
+  discovery (with the nmap commands as run), each service
   family with screenshots and a fenced proof block per finding, the
   follow-ups, and what was not covered. The manual review queue and coverage
   gaps are flagged before the story starts.
@@ -352,7 +433,7 @@ the loop — the branching logic is not frozen into the tool.
 ## Tests
 
 ```bash
-uv run python -m unittest discover -s tests -t .   # ~415 tests, ~10s, no network
+uv run python -m unittest discover -s tests -t .   # ~500 tests, ~25s, no network
 ```
 
 Fixture-driven, so no scanners are needed: captured nmap/sslscan XML and
@@ -378,7 +459,7 @@ CI) with nmap, sslscan and pinned nuclei and templates.
 
 To exercise the real scanners too, `uv run python -m tests.lab` starts nine
 exposed services on `127.0.0.2` (HTTP, HTTPS, IIS, SSH, Redis, MySQL,
-Elasticsearch, Docker API, SNMP) with a matching scope and policy in
+Elasticsearch, Docker API, SNMP) with a matching scope file and policy in
 `examples/lab/`. See `docs/LAB.md`.
 
 The suite deliberately covers the things that cause false positives in client
@@ -396,7 +477,5 @@ diffing.
 
 ## Legal
 
-For authorised testing only. Scanning infrastructure you do not own or have
-written permission to test is illegal in most jurisdictions. The scope file
-exists so that permission is recorded before the first packet — use it
-honestly.
+Only scan systems you own or have permission to test. Scanning anything else
+is illegal in most jurisdictions.

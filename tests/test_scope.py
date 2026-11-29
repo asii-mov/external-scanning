@@ -4,7 +4,6 @@ These are the tests that matter most: a bug here means scanning something
 nobody authorised.
 """
 
-import datetime as dt
 import json
 import tempfile
 import unittest
@@ -15,7 +14,6 @@ from extscan.scope import Scope, ScopeError
 BASE = {
     "engagement": "test",
     "client": "Test Client",
-    "authorization": {"reference": "TICKET-1", "authorized_by": "someone@test"},
     "targets": ["203.0.113.0/29"],
 }
 
@@ -31,21 +29,23 @@ class TestScopeLoading(unittest.TestCase):
     def test_loads_valid_scope(self):
         scope = Scope.load(write_scope())
         self.assertEqual(scope.engagement, "test")
-        self.assertEqual(scope.authorization.reference, "TICKET-1")
 
-    def test_refuses_missing_authorization_block(self):
-        data = dict(BASE)
-        del data["authorization"]
-        path = Path(tempfile.mkdtemp()) / "scope.json"
-        path.write_text(json.dumps(data))
-        with self.assertRaises(ScopeError) as cm:
-            Scope.load(path)
-        self.assertIn("authorization", str(cm.exception))
+    def test_targets_are_the_only_required_key(self):
+        path = Path(tempfile.mkdtemp()) / "perimeter.json"
+        path.write_text(json.dumps({"targets": ["203.0.113.7"]}))
+        scope = Scope.load(path)
+        self.assertEqual(scope.hosts(), ["203.0.113.7"])
+        self.assertEqual(scope.engagement, "perimeter")   # named after the file
 
-    def test_refuses_authorization_without_signoff(self):
+    def test_old_authorization_block_is_ignored(self):
+        scope = Scope.load(write_scope(authorization={
+            "reference": "T", "window_end": "2020-01-01T00:00:00Z"}))
+        self.assertTrue(scope.contains("203.0.113.1"))
+
+    def test_unknown_key_is_reported(self):
         with self.assertRaises(ScopeError) as cm:
-            Scope.load(write_scope(authorization={"reference": "TICKET-1"}))
-        self.assertIn("authorized_by", str(cm.exception))
+            Scope.load(write_scope(exclued=["203.0.113.5"]))
+        self.assertIn("exclued", str(cm.exception))
 
     def test_refuses_empty_targets(self):
         with self.assertRaises(ScopeError):
@@ -148,48 +148,79 @@ class TestUrlScoping(unittest.TestCase):
             self.scope.assert_url("http:///just-a-path")
 
 
-class TestTestingWindow(unittest.TestCase):
-    def test_no_window_is_permitted(self):
-        scope = Scope.load(write_scope())
-        ok, _ = scope.in_window()
-        self.assertTrue(ok)
+class TestScopeFromCommandLine(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
 
-    def test_before_window_opens(self):
-        scope = Scope.load(write_scope(authorization={
-            **BASE["authorization"],
-            "window_start": "2030-01-01T00:00:00Z",
-        }))
-        ok, why = scope.in_window()
-        self.assertFalse(ok)
-        self.assertIn("opens", why)
+    def test_single_address(self):
+        scope = Scope.from_specs(["203.0.113.10"])
+        self.assertEqual(scope.hosts(), ["203.0.113.10"])
+        self.assertEqual(scope.source_path, "")
+
+    def test_cidr_and_exclude(self):
+        scope = Scope.from_specs(["203.0.113.8/30"], exclude=["203.0.113.9"])
+        self.assertEqual(scope.hosts(), ["203.0.113.10"])
+        self.assertFalse(scope.contains("203.0.113.9"))
+
+    def test_targets_file_with_comments(self):
+        path = self.tmp / "targets.txt"
+        path.write_text("# perimeter\n203.0.113.10  # web\n\n198.51.100.14, 198.51.100.15\n")
+        scope = Scope.from_specs([str(path)])
+        self.assertEqual(scope.targets, ["203.0.113.10", "198.51.100.14", "198.51.100.15"])
+
+    def test_file_and_address_combine(self):
+        path = self.tmp / "targets.txt"
+        path.write_text("203.0.113.10\n")
+        scope = Scope.from_specs([str(path), "198.51.100.14", "203.0.113.10"])
+        self.assertEqual(scope.targets, ["203.0.113.10", "198.51.100.14"])
+
+    def test_lone_json_scope_file_stays_the_source(self):
+        path = write_scope()
+        self.assertEqual(Scope.from_specs([path]).source_path, path)
+
+    def test_json_scope_file_plus_exclude_keeps_its_fields(self):
+        path = write_scope(allow_hostnames=["www.test"], max_hosts=300,
+                           exclude=["203.0.113.5"])
+        scope = Scope.from_specs([path], exclude=["203.0.113.77"])
+        self.assertEqual(scope.source_path, "")
+        self.assertEqual(scope.allow_hostnames, ["www.test"])
+        self.assertEqual(scope.max_hosts, 300)
+        self.assertFalse(scope.contains("203.0.113.77"))
+        self.assertFalse(scope.contains("203.0.113.5"))   # the file's own exclude
+
+    def test_host_name_is_refused(self):
+        with self.assertRaises(ScopeError) as cm:
+            Scope.from_specs(["example.com"])
+        self.assertIn("not an IP address", str(cm.exception))
+
+    def test_no_targets_is_refused(self):
         with self.assertRaises(ScopeError):
-            scope.assert_window()
+            Scope.from_specs([])
 
-    def test_after_window_closes(self):
-        scope = Scope.load(write_scope(authorization={
-            **BASE["authorization"],
-            "window_end": "2020-01-01T00:00:00Z",
-        }))
-        ok, why = scope.in_window()
-        self.assertFalse(ok)
-        self.assertIn("closed", why)
+    def test_empty_targets_file_is_refused(self):
+        path = self.tmp / "targets.txt"
+        path.write_text("# nothing yet\n")
+        with self.assertRaises(ScopeError):
+            Scope.from_specs([str(path)])
 
-    def test_inside_window(self):
-        now = dt.datetime.now(dt.timezone.utc)
-        scope = Scope.load(write_scope(authorization={
-            **BASE["authorization"],
-            "window_start": (now - dt.timedelta(days=1)).isoformat(),
-            "window_end": (now + dt.timedelta(days=1)).isoformat(),
-        }))
-        self.assertTrue(scope.in_window()[0])
+    def test_internal_target_needs_allow_private(self):
+        with self.assertRaises(ScopeError) as cm:
+            Scope.from_specs(["192.168.1.1"])
+        self.assertIn("--allow-private", str(cm.exception))
+        self.assertTrue(Scope.from_specs(["192.168.1.1"], allow_private=True)
+                        .contains("192.168.1.1"))
 
-    def test_unparseable_window_fails_closed(self):
-        scope = Scope.load(write_scope(authorization={
-            **BASE["authorization"], "window_end": "next tuesday",
-        }))
-        ok, why = scope.in_window()
-        self.assertFalse(ok)
-        self.assertIn("unparseable", why)
+    def test_max_hosts_still_applies(self):
+        with self.assertRaises(ScopeError):
+            Scope.from_specs(["203.0.0.0/16"])
+        self.assertEqual(Scope.from_specs(["203.0.113.0/24"], max_hosts=254).host_count(), 254)
+
+    def test_saved_scope_round_trips(self):
+        scope = Scope.from_specs(["203.0.113.8/30"], exclude=["203.0.113.9"], name="edge")
+        scope.save(self.tmp / "scope.json")
+        again = Scope.load(scope.source_path)
+        self.assertEqual(again.to_file_dict(), scope.to_file_dict())
+
 
 
 class TestHostExpansion(unittest.TestCase):

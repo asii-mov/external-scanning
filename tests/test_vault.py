@@ -95,11 +95,11 @@ class TestVaultFromLabRun(_VaultCase):
 
     def test_auditor_view_comes_before_the_story(self):
         warning = self.summary.index("[!warning] Before this report goes out")
-        self.assertLess(warning, self.summary.index("## 1. Scope and authorisation"))
+        self.assertLess(warning, self.summary.index("## 1. Scope\n"))
         self.assertIn("42 items need an auditor's decision", self.summary)
 
     def test_story_runs_in_the_order_the_work_happened(self):
-        order = ["Scope and authorisation", "Discovery: what was listening",
+        order = ["Scope", "Discovery: what was listening",
                  "Web applications", "Following up", "What we did not cover"]
         positions = [self.summary.index(f". {h}\n") for h in order]
         self.assertEqual(positions, sorted(positions))

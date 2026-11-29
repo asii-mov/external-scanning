@@ -1,9 +1,10 @@
-"""Engagement scope: who authorised this, what may be touched, what may not.
+"""Scan scope: what may be touched, what may not.
 
 Two jobs here, and the second is the one that matters once the pipeline starts
-looping. First, refuse to run at all without a scope file that records written
-authorisation. Second, re-check every single target immediately before it is
-touched -- including targets derived from tool output.
+looping. First, turn what the operator typed (addresses, CIDRs, a targets
+file, a JSON scope file) into a checked target list. Second, re-check every
+single target immediately before it is touched -- including targets derived
+from tool output.
 
 That second check is not paranoia. Leads come from scanner results, HTTP
 redirects and OpenAPI `servers` blocks, all of which are controlled by the
@@ -13,16 +14,17 @@ competitor's netblock must not drag the scan along with it.
 
 from __future__ import annotations
 
-import datetime as dt
 import ipaddress
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import audit
+
 
 class ScopeError(Exception):
-    """Raised when something would be touched that is not authorised."""
+    """Raised when something would be touched that is not in scope."""
 
 
 # Listed explicitly rather than using ipaddress' .is_private, which also covers
@@ -59,84 +61,146 @@ def is_internal_address(address: str) -> bool:
         return False
 
 
-@dataclass
-class Authorization:
-    reference: str
-    authorized_by: str
-    window_start: str = ""
-    window_end: str = ""
-    notes: str = ""
+DEFAULT_MAX_HOSTS = 1024
 
-    @classmethod
-    def from_dict(cls, d: dict) -> Authorization:
-        missing = [k for k in ("reference", "authorized_by") if not d.get(k)]
-        if missing:
-            raise ScopeError(
-                "scope.authorization is missing required field(s): "
-                + ", ".join(missing)
-                + ". Record the ticket/contract reference and the person who "
-                "signed off before scanning anything."
-            )
-        return cls(
-            reference=str(d["reference"]),
-            authorized_by=str(d["authorized_by"]),
-            window_start=str(d.get("window_start", "")),
-            window_end=str(d.get("window_end", "")),
-            notes=str(d.get("notes", "")),
-        )
+# The keys a JSON scope file may carry. Anything else is a typo worth
+# reporting, except `//comment` keys and the `authorization` block that
+# older scope files had, which is ignored.
+_SCOPE_KEYS = {"engagement", "client", "targets", "exclude", "allow_hostnames",
+               "domains", "max_hosts", "allow_private"}
+_IGNORED_KEYS = {"authorization"}
 
 
-def _parse_ts(value: str) -> dt.datetime:
-    v = value.strip().replace("Z", "+00:00")
-    stamp = dt.datetime.fromisoformat(v)
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=dt.timezone.utc)
-    return stamp
+def _read_targets_file(path: Path) -> list[str]:
+    """A plain targets file: addresses or CIDRs separated by newlines, spaces
+    or commas. `#` starts a comment."""
+    try:
+        text = path.read_text()
+    except UnicodeDecodeError as exc:
+        raise ScopeError(f"targets file {path} is not text: {exc}") from exc
+    out: list[str] = []
+    for line in text.splitlines():
+        out += line.split("#", 1)[0].replace(",", " ").split()
+    if not out:
+        raise ScopeError(f"targets file {path} lists no targets")
+    return out
 
 
 @dataclass
 class Scope:
-    engagement: str
-    client: str
-    authorization: Authorization
+    engagement: str = ""
+    client: str = ""
     targets: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)
     allow_hostnames: list[str] = field(default_factory=list)
     domains: list[str] = field(default_factory=list)
-    max_hosts: int = 1024
+    max_hosts: int = DEFAULT_MAX_HOSTS
     allow_private: bool = False
     source_path: str = ""
 
     @classmethod
     def load(cls, path: str | Path) -> Scope:
+        """Load a JSON scope file. Only `targets` is required."""
         p = Path(path)
         if not p.exists():
             raise ScopeError(f"scope file not found: {p}")
         try:
             data = json.loads(p.read_text())
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ScopeError(f"scope file {p} is not valid JSON: {exc}") from exc
-        if "authorization" not in data:
-            raise ScopeError(
-                f"{p} has no `authorization` block. extscan will not scan a "
-                "target without a recorded sign-off; see examples/scope.example.json"
-            )
+        if not isinstance(data, dict):
+            raise ScopeError(f"scope file {p} must be a JSON object with a `targets` list")
+        unknown = sorted(k for k in data
+                         if k not in _SCOPE_KEYS | _IGNORED_KEYS and not k.startswith("//"))
+        if unknown:
+            raise ScopeError(f"{p} has unknown key(s): {', '.join(unknown)}. "
+                             f"Known keys: {', '.join(sorted(_SCOPE_KEYS))}")
         if not data.get("targets"):
             raise ScopeError(f"{p} lists no targets")
         scope = cls(
-            engagement=str(data.get("engagement", "unnamed engagement")),
+            engagement=str(data.get("engagement", "")) or p.stem,
             client=str(data.get("client", "")),
-            authorization=Authorization.from_dict(data["authorization"]),
             targets=[str(t) for t in data["targets"]],
             exclude=[str(t) for t in data.get("exclude", [])],
             allow_hostnames=[h.lower() for h in data.get("allow_hostnames", [])],
             domains=[d.lower().strip().rstrip(".") for d in data.get("domains", [])],
-            max_hosts=int(data.get("max_hosts", 1024)),
+            max_hosts=int(data.get("max_hosts", DEFAULT_MAX_HOSTS)),
             allow_private=bool(data.get("allow_private", False)),
             source_path=str(p),
         )
         scope.validate()
         return scope
+
+    @classmethod
+    def from_specs(cls, specs: list[str], *, exclude: list[str] | None = None,
+                   name: str = "", allow_private: bool = False,
+                   max_hosts: int | None = None) -> Scope:
+        """Build a scope from what was typed on the command line.
+
+        Each spec is an address (`203.0.113.10`), a CIDR (`203.0.113.0/27`),
+        a targets file (one per line) or a JSON scope file. They combine. A
+        single JSON scope file with nothing added keeps its `source_path`, so
+        later stages re-read it and follow edits; anything else has no file
+        until the run directory saves one.
+        """
+        if not specs:
+            raise ScopeError("no targets given: pass an address, a CIDR, or a targets file")
+        scope = cls()
+        loaded: list[Scope] = []
+        for spec in specs:
+            path = Path(spec)
+            if path.is_file():
+                if path.suffix.lower() == ".json":
+                    other = Scope.load(path)
+                    loaded.append(other)
+                    scope.targets += other.targets
+                    scope.exclude += other.exclude
+                    scope.allow_hostnames += other.allow_hostnames
+                    scope.domains += other.domains
+                    scope.allow_private = scope.allow_private or other.allow_private
+                else:
+                    scope.targets += _read_targets_file(path)
+                continue
+            try:
+                ipaddress.ip_network(spec, strict=False)
+            except ValueError:
+                raise ScopeError(
+                    f"{spec!r} is not an IP address, a CIDR, or a file that exists. "
+                    "Host names are not scan targets: give the addresses, and list "
+                    "names under `allow_hostnames` or `domains` in a JSON scope file."
+                ) from None
+            scope.targets.append(spec)
+        untouched = (len(specs) == 1 and len(loaded) == 1 and not exclude and not name
+                     and max_hosts is None and (loaded[0].allow_private or not allow_private))
+        if untouched:
+            return loaded[0]
+        scope.targets = list(dict.fromkeys(scope.targets))
+        scope.exclude = list(dict.fromkeys(scope.exclude + list(exclude or [])))
+        scope.allow_private = scope.allow_private or allow_private
+        if max_hosts is not None:
+            scope.max_hosts = max_hosts
+        elif loaded:
+            scope.max_hosts = max(s.max_hosts for s in loaded)
+        scope.client = next((s.client for s in loaded if s.client), "")
+        scope.engagement = (name or next((s.engagement for s in loaded), "")
+                            or scope.targets[0] + (f" +{len(scope.targets) - 1}"
+                                                   if len(scope.targets) > 1 else ""))
+        scope.validate()
+        return scope
+
+    def to_file_dict(self) -> dict:
+        """The JSON scope file equivalent of this scope."""
+        return {
+            "engagement": self.engagement, "client": self.client,
+            "targets": self.targets, "exclude": self.exclude,
+            "allow_hostnames": self.allow_hostnames, "domains": self.domains,
+            "max_hosts": self.max_hosts, "allow_private": self.allow_private,
+        }
+
+    def save(self, path: str | Path) -> None:
+        """Write this scope as a JSON scope file and make it the source."""
+        Path(path).write_text(json.dumps(self.to_file_dict(), indent=2) + "\n")
+        self.source_path = str(path)
 
     def validate(self) -> None:
         """Parse every network now, so a typo fails before any packet is sent."""
@@ -149,16 +213,16 @@ class Scope:
             for net in self._networks(self.targets):
                 if _is_internal(net):
                     raise ScopeError(
-                        f"target {net} is internal/loopback address space but "
-                        "scope.allow_private is false. Set it to true only if the "
-                        "engagement really covers internal space -- on an external "
-                        "audit this usually means a typo in the target list."
+                        f"target {net} is internal/loopback address space. On an "
+                        "external scan that usually means a typo. If you mean it, "
+                        "pass --allow-private (or set `allow_private` in the scope file)."
                     )
         n = self.host_count()
         if n > self.max_hosts:
             raise ScopeError(
                 f"scope expands to {n} hosts, over max_hosts={self.max_hosts}. "
-                "Raise max_hosts deliberately or narrow the targets."
+                "Pass --max-hosts (or set `max_hosts` in the scope file) "
+                "to raise it deliberately, or narrow the targets."
             )
 
     @staticmethod
@@ -211,8 +275,9 @@ class Scope:
     def assert_host(self, host: str, context: str = "") -> None:
         if not self.contains(host):
             where = f" ({context})" if context else ""
+            audit.log("scope.refused", target=host, context=context)
             raise ScopeError(
-                f"refusing to touch {host!r}{where}: not in engagement scope. "
+                f"refusing to touch {host!r}{where}: not in scope. "
                 "If this came from scanner output or a redirect, treat it as a "
                 "finding to report, not a target to follow."
             )
@@ -231,6 +296,7 @@ class Scope:
         if normal and any(normal == d or normal.endswith("." + d) for d in self.domains):
             return normal
         where = f" ({context})" if context else ""
+        audit.log("scope.refused", target=name, context=context or "dns query")
         raise ScopeError(
             f"refusing DNS query for {name!r}{where}: not under any scope domain. "
             "A name found in a DNS answer is a finding to report, not a zone to query."
@@ -247,46 +313,13 @@ class Scope:
         self.assert_host(host, context or f"url {url}")
         return host
 
-    def in_window(self, now: dt.datetime | None = None) -> tuple[bool, str]:
-        """Check the testing window. Returns (ok, human-readable reason)."""
-        a = self.authorization
-        if not a.window_start and not a.window_end:
-            return True, "no window recorded in scope file"
-        now = now or dt.datetime.now(dt.timezone.utc)
-        try:
-            if a.window_start and now < _parse_ts(a.window_start):
-                return False, f"testing window opens {a.window_start}"
-            if a.window_end and now > _parse_ts(a.window_end):
-                return False, f"testing window closed {a.window_end}"
-        except ValueError as exc:
-            return False, f"unparseable window in scope file: {exc}"
-        return True, "within authorised window"
-
-    def assert_window(self, now: dt.datetime | None = None) -> None:
-        ok, why = self.in_window(now)
-        if not ok:
-            raise ScopeError(
-                f"outside the authorised testing window: {why}. "
-                "Amend the scope file only with the client's written agreement."
-            )
-
     def summary(self) -> dict:
-        ok, why = self.in_window()
         return {
             "engagement": self.engagement,
             "client": self.client,
-            "authorization": {
-                "reference": self.authorization.reference,
-                "authorized_by": self.authorization.authorized_by,
-                "window_start": self.authorization.window_start,
-                "window_end": self.authorization.window_end,
-                "notes": self.authorization.notes,
-            },
             "targets": self.targets,
             "exclude": self.exclude,
             "domains": self.domains,
             "host_count": self.host_count(),
-            "window_ok": ok,
-            "window_note": why,
             "source_path": self.source_path,
         }

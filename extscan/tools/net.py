@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
+from extscan import audit
 from extscan.policy import HttpPolicy
 from extscan.scope import Scope, ScopeError
 
@@ -106,6 +107,8 @@ def fetch(url: str, scope: Scope, policy: HttpPolicy, *, method: str = "GET",
             with opener.open(req, timeout=policy.timeout_sec) as resp:
                 raw = resp.read(policy.max_body_bytes + 1)
                 truncated = len(raw) > policy.max_body_bytes
+                audit.log("http.request", method=method, url=current, status=resp.status,
+                          bytes=len(raw))
                 return Response(
                     url=current, status=resp.status, reason=resp.reason or "",
                     headers={k.lower(): v for k, v in resp.headers.items()},
@@ -114,6 +117,8 @@ def fetch(url: str, scope: Scope, policy: HttpPolicy, *, method: str = "GET",
                 )
         except urllib.error.HTTPError as exc:
             headers = {k.lower(): v for k, v in (exc.headers or {}).items()}
+            audit.log("http.request", method=method, url=current, status=exc.status,
+                      location=headers.get("location"))
             if exc.status in (301, 302, 303, 307, 308) and headers.get("location"):
                 target = urllib.parse.urljoin(current, headers["location"])
                 chain.append(f"{current} -> {exc.status} -> {target}")
@@ -128,6 +133,8 @@ def fetch(url: str, scope: Scope, policy: HttpPolicy, *, method: str = "GET",
             return Response(url=current, status=exc.status, reason=exc.reason or "",
                             headers=headers, body=body, redirect_chain=chain)
         except (urllib.error.URLError, TimeoutError, ssl.SSLError, OSError) as exc:
+            audit.log("http.request", method=method, url=current,
+                      error=f"{type(exc).__name__}: {exc}"[:200])
             return Response(url=current, status=0, redirect_chain=chain,
                             error=f"{type(exc).__name__}: {exc}")
 
@@ -214,6 +221,7 @@ def inspect_tls(host: str, port: int, scope: Scope, *, timeout: float = 8.0,
     """Collect certificate and protocol detail for one TLS endpoint."""
     scope.assert_host(host, context=f"tls inspect {host}:{port}")
     info = TlsInfo(host=host, port=port)
+    audit.log("tls.inspect", host=host, port=port, protocol_probes=probe_protocols)
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
 
     try:

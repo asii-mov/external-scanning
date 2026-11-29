@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
+from extscan import audit
 from extscan.models import Finding, Host
 from extscan.runner import Runner, have
 from extscan.scope import Scope
@@ -76,6 +77,8 @@ def from_crtsh(domain: str, timeout: float = 30.0,
         "User-Agent": "extscan/0.2 (authorised security assessment)",
         "Accept": "application/json",
     })
+    audit.log("http.request", method="GET", url=url,
+              note="third party: certificate transparency lookup")
     try:
         with opener.open(req, timeout=timeout) as resp:
             payload = resp.read(16 * 1024 * 1024)
@@ -141,6 +144,7 @@ def resolve(name: str, timeout: float = 5.0) -> tuple[list[str], str]:
     host's own resolver configuration, which is what the auditor's other tools
     will do too.
     """
+    audit.log("dns.resolve", name=name, via="system resolver")
     original = socket.getdefaulttimeout()
     try:
         socket.setdefaulttimeout(timeout)

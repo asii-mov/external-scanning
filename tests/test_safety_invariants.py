@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from extscan.policy import Policy
-from extscan.scope import Authorization, Scope, ScopeError
+from extscan.scope import Scope, ScopeError
 from extscan.tools import dns, net, nuclei
 from tests.test_dns import (
     CLIENT_ZONE,
@@ -99,7 +99,7 @@ class TestNoShellExecution(unittest.TestCase):
 class TestDefaultPolicyIsNonDestructive(unittest.TestCase):
     def setUp(self):
         self.profiles = {name: Policy.for_profile(name)
-                         for name in ("quick", "standard", "thorough")}
+                         for name in ("quick", "standard", "aggressive")}
 
     def test_destructive_nuclei_families_excluded_in_every_profile(self):
         for name, policy in self.profiles.items():
@@ -158,7 +158,7 @@ class TestDefaultPolicyIsNonDestructive(unittest.TestCase):
 
     def test_unknown_profile_rejected(self):
         with self.assertRaises(ValueError):
-            Policy.for_profile("aggressive")
+            Policy.for_profile("destructive")
 
 
 class TestNoSetOperationsInSnmp(unittest.TestCase):
@@ -235,8 +235,6 @@ class TestScopeEnforcementIsPresentOnNetworkPaths(unittest.TestCase):
         self.addCleanup(server.shutdown)
 
         scope = Scope(engagement="redirect test", client="self-test",
-                      authorization=Authorization(reference="LOCAL-TEST",
-                                                  authorized_by="test harness"),
                       targets=["127.0.0.1/32"], allow_private=True)
         resp = net.fetch(f"http://127.0.0.1:{server.server_address[1]}/graphql", scope,
                          Policy().http, method="POST", data=b"{}")
@@ -394,8 +392,6 @@ class TestScreenshotsStayInScope(unittest.TestCase):
             self.addCleanup(server.shutdown)
 
         scope = Scope(engagement="screenshot test", client="self-test",
-                      authorization=Authorization(reference="LOCAL-TEST",
-                                                  authorized_by="test harness"),
                       targets=["127.0.0.2/32"], allow_private=True)
         base = f"http://127.0.0.2:{inside.server_address[1]}"
         with tempfile.TemporaryDirectory() as tmp, \
@@ -410,21 +406,6 @@ class TestScreenshotsStayInScope(unittest.TestCase):
         self.assertIn(f"{off_url}/via-img.png", page["blocked"])
         self.assertEqual(hop["blocked"], [f"{off_url}/stolen"])
         self.assertTrue(hop["final_url"].startswith(base))
-
-
-class TestAuthorisationCannotBeSkipped(unittest.TestCase):
-    def test_init_run_checks_the_testing_window(self):
-        source = (SOURCE_DIR / "pipeline.py").read_text()
-        self.assertIn("scope.assert_window()", source)
-
-    def test_every_active_stage_checks_the_window(self):
-        source = (SOURCE_DIR / "pipeline.py").read_text()
-        # init_run, discover, probe, chase_leads
-        self.assertGreaterEqual(source.count("scope.assert_window()"), 4)
-
-    def test_scope_load_requires_authorization(self):
-        source = (SOURCE_DIR / "scope.py").read_text()
-        self.assertIn("has no `authorization` block", source)
 
 
 if __name__ == "__main__":

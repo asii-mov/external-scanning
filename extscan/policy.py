@@ -210,6 +210,12 @@ class LLMPolicy:
     analyse_findings_above: str = "medium"
 
 
+# `aggressive` means wider and deeper (every TCP port, more follow-up), never
+# disruptive: the excluded NSE scripts and nuclei tags apply to all profiles.
+PROFILES = ("quick", "standard", "aggressive")
+PROFILE_ALIASES = {"thorough": "aggressive"}  # the profile's old name
+
+
 @dataclass
 class Policy:
     profile: str = "standard"
@@ -230,6 +236,7 @@ class Policy:
 
     @classmethod
     def for_profile(cls, name: str) -> Policy:
+        name = PROFILE_ALIASES.get(name, name)
         p = cls(profile=name)
         if name == "quick":
             p.nmap.tcp_ports = TCP_QUICK
@@ -239,7 +246,7 @@ class Policy:
             p.nuclei.severities = ["medium", "high", "critical"]
             p.nuclei.rate_limit = 30
             p.max_lead_depth = 2
-        elif name == "thorough":
+        elif name == "aggressive":
             p.nmap.tcp_ports = "1-65535"
             p.nmap.version_intensity = 9
             p.nmap.host_timeout = "90m"
@@ -248,7 +255,7 @@ class Policy:
             p.nuclei.timeout_sec = 10800
             p.max_lead_depth = 4
         elif name != "standard":
-            raise ValueError(f"unknown profile {name!r} (quick|standard|thorough)")
+            raise ValueError(f"unknown profile {name!r} ({'|'.join(PROFILES)})")
         return p
 
     @classmethod

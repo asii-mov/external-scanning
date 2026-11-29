@@ -14,7 +14,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def scope_for(targets, **extra) -> Scope:
     data = {
         "engagement": "t", "client": "c",
-        "authorization": {"reference": "T-1", "authorized_by": "x@test"},
         "targets": targets, **extra,
     }
     path = Path(tempfile.mkdtemp()) / "scope.json"
@@ -174,9 +173,9 @@ class TestNmapArgvConstruction(unittest.TestCase):
         self.assertNotIn("dos", selected)
         self.assertIn("dos", excluded)
 
-    def test_thorough_profile_scans_all_ports(self):
+    def test_aggressive_profile_scans_all_ports(self):
         from extscan.policy import Policy
-        argv = nmap.tcp_argv(self.scope, Policy.for_profile("thorough"), "scan-o.xml")
+        argv = nmap.tcp_argv(self.scope, Policy.for_profile("aggressive"), "scan-o.xml")
         self.assertIn("1-65535", argv)
 
 

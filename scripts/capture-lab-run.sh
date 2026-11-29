@@ -27,7 +27,7 @@ else
     (uv run --locked python -m tests.lab > /out/lab.log 2>&1 &)
     sleep 5
     uv run --locked extscan --runs-dir /out/runs run \
-      --scope examples/lab/scope.json --policy examples/lab/policy.json > /out/run.log 2>&1
+      examples/lab/scope.json --policy examples/lab/policy.json > /out/run.log 2>&1
     { echo "nmap: $(nmap --version | head -1)"
       echo "sslscan: $(sslscan --version 2>&1 | head -1)"
       echo "nuclei: $(nuclei -version 2>&1 | grep -i "engine version")"
@@ -40,7 +40,7 @@ fi
 find "$dest" -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
 mkdir -p "$dest/raw"
 for f in run.json hosts.json services.json findings.json leads.json degradations.json \
-         checkpoints.json commands.jsonl report.md report.json versions.txt run.log; do
+         checkpoints.json commands.jsonl audit.jsonl report.md report.json versions.txt run.log; do
   if [ -f "$run/$f" ]; then cp "$run/$f" "$dest/"; fi
 done
 for f in "$run"/raw/*.xml "$run"/raw/nuclei.jsonl "$run"/raw/nuclei-targets.txt \

@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import __version__, vault
+from . import __version__, audit, vault
 from . import chase as chase_mod
 from . import probes as probes_mod
 from . import report as report_mod
@@ -36,10 +36,20 @@ from .triage import triage
 
 
 def init_run(runs_dir: str, scope: Scope, policy: Policy,
-             run_id: str | None = None) -> Store:
+             run_id: str | None = None, argv: list[str] | None = None) -> Store:
     """Create a run directory and record what we are about to do, and why."""
-    scope.assert_window()
     store = Store.create(runs_dir, scope.engagement, run_id=run_id)
+    if not scope.source_path:
+        # Targets came from the command line. Later stages re-read the scope
+        # from disk, so give them a file -- one the operator can edit mid-run.
+        scope.save(store.path / "scope.json")
+    if argv is not None:
+        audit.invocation(store.path, argv, __version__)
+    audit.log_to(store.path, "run.create", run_id=store.run_id, profile=policy.profile,
+                 targets=scope.targets, exclude=scope.exclude, domains=scope.domains,
+                 allow_hostnames=scope.allow_hostnames, hosts=scope.host_count(),
+                 scope_file=scope.source_path, tcp_ports=policy.nmap.tcp_ports,
+                 udp_ports=policy.nmap.udp_ports if policy.nmap.do_udp else None)
     store.write_meta({
         "run_id": store.run_id,
         "extscan_version": __version__,
@@ -172,10 +182,10 @@ def _run_nmap_pass(store: Store, scope: Scope, policy: Policy, runner: Runner,
     return totals
 
 
+@audit.stage("discover")
 def discover(store: Store, scope: Scope, policy: Policy, runner: Runner,
              tcp: bool = True, udp: bool | None = None,
              resume: bool = False) -> dict:
-    scope.assert_window()
     do_udp = policy.nmap.do_udp if udp is None else udp
     udp_blocked = do_udp and nmap.udp_requires_root()
     summary: dict = {"tcp": None, "udp": None}
@@ -232,6 +242,7 @@ def _check_host_names(store: Store, scope: Scope, policy: Policy, runner: Runner
     store.replace_findings(kept + ([note] if note else []))
 
 
+@audit.stage("recon")
 def recon(store: Store, scope: Scope, policy: Policy, runner: Runner) -> dict:
     """Enumerate subdomains of the scope's domains, split them by scope, then
     audit each domain's DNS (zone transfer, NSEC walk, dangling records).
@@ -239,7 +250,6 @@ def recon(store: Store, scope: Scope, policy: Policy, runner: Runner) -> dict:
     Runs before discovery when used, because in-scope names it finds add hosts
     worth scanning. Out-of-scope names are reported and never touched.
     """
-    scope.assert_window()
     if not scope.domains:
         print("  no `domains` in the scope file; nothing to enumerate")
         print("  (add e.g. \"domains\": [\"example.com\"] to enable this stage)")
@@ -316,10 +326,10 @@ def _record_dns(store: Store, stage: str, result: dns.CheckResult) -> int:
     return len(result.findings)
 
 
+@audit.stage("probe")
 def probe(store: Store, scope: Scope, policy: Policy, runner: Runner,
           only: list[str] | None = None, force: bool = False,
           skip_nuclei: bool = False) -> dict:
-    scope.assert_window()
     services = store.services()
     if not services:
         print("  no services recorded; run discover first")
@@ -418,6 +428,7 @@ def _run_one_probe(ctx: ProbeContext, p: probes_mod.Probe, svc):
     return p.run(ctx, svc)
 
 
+@audit.stage("chase")
 def chase_leads(store: Store, scope: Scope, policy: Policy, runner: Runner,
                 lead_ids: list[str] | None = None, kinds: list[str] | None = None,
                 rounds: int = 2, llm=None) -> dict:
@@ -429,7 +440,6 @@ def chase_leads(store: Store, scope: Scope, policy: Policy, runner: Runner,
     runs and then abandoned with its error recorded -- which stops a single
     unreachable host from blocking the stage on every resume.
     """
-    scope.assert_window()
     ctx = ProbeContext(scope=scope, policy=policy, runner=runner, llm=llm)
     total_f = total_l = handled = 0
     abandoned = 0
@@ -529,6 +539,7 @@ SHOTS_UNAVAILABLE = "screenshot browser unavailable"
 SHOTS_FAILED = "screenshots failed for some web services"
 
 
+@audit.stage("screenshot")
 def screenshot(store: Store, scope: Scope, policy: Policy, force: bool = False,
                shooter_factory=None, dry_run: bool = False) -> dict:
     """Capture each web service's root page, plus pages behind findings.
@@ -536,7 +547,6 @@ def screenshot(store: Store, scope: Scope, policy: Policy, force: bool = False,
     `shooter_factory` is a context manager yielding a Shooter; tests pass a
     fake. A missing browser is a coverage gap, never a failure.
     """
-    scope.assert_window()
     sp = policy.screenshots
     if not sp.enabled:
         print("  screenshots disabled by policy")
@@ -600,6 +610,7 @@ def screenshot(store: Store, scope: Scope, policy: Policy, force: bool = False,
     return {"captured": captured, "failed": len(merged) - captured}
 
 
+@audit.stage("report")
 def make_report(store: Store, scope: Scope, runner: Runner | None = None) -> dict:
     findings = store.findings()
     leads = store.leads()

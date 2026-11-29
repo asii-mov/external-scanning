@@ -25,6 +25,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+from extscan import audit
 from extscan.resilience import CircuitBreaker, CircuitOpen, RetryPolicy, retry
 
 from .base import (
@@ -143,6 +144,9 @@ class LLMClient:
         if truncated:
             self.stats.truncated_inputs += 1
         prompt = build_prompt(question, safe_evidence, context)
+        audit.log("llm.request", provider=self.provider.name,
+                  model=getattr(self.provider, "model", ""), chars_sent=len(prompt),
+                  about=(context or {}).get("url") or (context or {}).get("host"))
 
         started = time.monotonic()
         try:

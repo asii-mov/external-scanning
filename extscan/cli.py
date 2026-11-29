@@ -13,9 +13,9 @@ import contextlib
 import json
 import sys
 
-from . import __version__, pipeline
+from . import __version__, audit, pipeline
 from .models import Finding, severity_rank
-from .policy import Policy, tcp_port_spec
+from .policy import PROFILES, Policy, tcp_port_spec
 from .probes import REGISTRY
 from .resilience import Degradation
 from .runner import Runner, doctor
@@ -23,6 +23,9 @@ from .scope import Scope, ScopeError
 from .store import Store
 
 DEFAULT_RUNS_DIR = "runs"
+
+# Commands that only read a run. Everything else is recorded in its audit log.
+READ_ONLY_COMMANDS = {"leads", "status", "services", "findings", "show", "gaps", "log"}
 
 
 def _emit(data, as_json: bool, human) -> None:
@@ -33,15 +36,19 @@ def _emit(data, as_json: bool, human) -> None:
 
 
 def _open(args) -> Store:
-    return Store.open(args.runs_dir, args.run)
+    store = Store.open(args.runs_dir, args.run)
+    if args.command not in READ_ONLY_COMMANDS:
+        audit.invocation(store.path, args.argv, __version__)
+    return store
 
 
 def _scope_for(store: Store, args) -> Scope:
     """Reload the scope file recorded at init, unless overridden.
 
     Re-reading from disk is deliberate: scope can legitimately change
-    mid-engagement (a host gets excluded after the client objects), and the
-    enforcement must follow the current file, not a snapshot.
+    mid-run (a host gets excluded after its owner objects), and the
+    enforcement must follow the current file, not a snapshot. A run started
+    from targets on the command line has its file at `<run>/scope.json`.
     """
     path = getattr(args, "scope", None) or store.meta().get("scope", {}).get("source_path")
     if not path:
@@ -116,22 +123,35 @@ def cmd_doctor(args) -> int:
     return 1 if "nmap" in missing else 0
 
 
-def cmd_init(args) -> int:
-    scope = Scope.load(args.scope)
+def _new_run(args):
+    """Scope, policy and run directory for `init`, `run` and the profile commands."""
+    specs = list(args.targets) + list(args.scope or [])
+    scope = Scope.from_specs(specs, exclude=args.exclude, name=args.name or "",
+                             allow_private=args.allow_private, max_hosts=args.max_hosts)
     policy = Policy.load(args.policy, profile=args.profile)
     if args.tcp_ports:
         policy.nmap.tcp_ports = args.tcp_ports
-    store = pipeline.init_run(args.runs_dir, scope, policy, run_id=args.id)
+    store = pipeline.init_run(args.runs_dir, scope, policy, run_id=args.id, argv=args.argv)
+    return scope, policy, store
+
+
+def _print_plan(store: Store, scope: Scope, policy: Policy) -> None:
+    ports = policy.nmap.tcp_ports
+    print(f"Run {store.run_id}  ({store.path})")
+    print(f"  targets: {', '.join(scope.targets)}  -> {scope.host_count()} host(s)")
+    if scope.exclude:
+        print(f"  exclude: {', '.join(scope.exclude)}")
+    print(f"  profile: {policy.profile}   tcp ports: "
+          f"{ports if len(ports) <= 40 else ports[:37] + '...'}")
+    print(f"  scope:   {scope.source_path}")
+
+
+def cmd_init(args) -> int:
+    scope, policy, store = _new_run(args)
     data = {"run_id": store.run_id, "path": str(store.path), "scope": scope.summary()}
 
     def human(d):
-        s = d["scope"]
-        print(f"Run {d['run_id']} created at {d['path']}")
-        print(f"  engagement: {s['engagement']}  client: {s['client']}")
-        print(f"  authorisation: {s['authorization']['reference']} "
-              f"(by {s['authorization']['authorized_by']})")
-        print(f"  window: {s['window_note']}")
-        print(f"  targets: {', '.join(s['targets'])}  -> {s['host_count']} host(s)")
+        _print_plan(store, scope, policy)
         print(f"\nNext: extscan discover {d['run_id']}")
 
     _emit(data, args.json, human)
@@ -384,6 +404,34 @@ def cmd_gaps(args) -> int:
     return 0
 
 
+def cmd_log(args) -> int:
+    """Show the audit log: every action taken in this run, in order."""
+    store = _open(args)
+    events = audit.read(store.path)
+    if args.action:
+        events = [e for e in events
+                  if any(e.get("action", "").startswith(a) for a in args.action)]
+    if args.grep:
+        events = [e for e in events if args.grep in json.dumps(e)]
+    if args.tail:
+        events = events[-args.tail:]
+
+    def human(rows):
+        if not rows:
+            print("No matching audit events.")
+            return
+        for e in rows:
+            rest = {k: v for k, v in e.items() if k not in ("ts", "action")}
+            if "argv" in rest:
+                rest["argv"] = " ".join(map(str, rest["argv"]))
+            detail = "  ".join(f"{k}={v}" for k, v in rest.items())
+            print(f"{e.get('ts', '?'):<24} {e.get('action', '?'):<16} {detail}")
+        print(f"\n{len(rows)} event(s) from {store.path / audit.FILENAME}")
+
+    _emit(events, args.json, human)
+    return 0
+
+
 def cmd_resume(args) -> int:
     """Carry on a run that was interrupted, skipping completed work."""
     store = _open(args)
@@ -419,12 +467,12 @@ def cmd_resume(args) -> int:
 
 
 def cmd_run(args) -> int:
-    scope = Scope.load(args.scope)
-    policy = Policy.load(args.policy, profile=args.profile)
-    if args.tcp_ports:
-        policy.nmap.tcp_ports = args.tcp_ports
-    store = pipeline.init_run(args.runs_dir, scope, policy, run_id=args.id)
-    print(f"Run {store.run_id}\n")
+    scope, policy, store = _new_run(args)
+    if args.json:
+        print(f"Run {store.run_id}\n", file=sys.stderr)
+    else:
+        _print_plan(store, scope, policy)
+        print()
     runner = _runner(store, args)
     result = pipeline.run_all(store, scope, policy, runner, rounds=args.rounds,
                               llm=_llm_for(store, policy, args))
@@ -432,6 +480,9 @@ def cmd_run(args) -> int:
     def human(d):
         print(f"\nReport: {d['report']['paths']['markdown']}")
         print(f"{d['report']['review_items']} item(s) need manual review.")
+        gaps = store.degradations()
+        if gaps:
+            print(f"{len(gaps)} coverage gap(s) -- see `extscan gaps {store.run_id}`")
 
     _emit({"run_id": store.run_id, **result}, args.json, human)
     return 0
@@ -489,13 +540,35 @@ def _tcp_ports(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+PROFILE_HELP = {
+    "quick": "25 common TCP ports, lighter checks. Minutes.",
+    "standard": "~1100 TCP ports, all checks. The default.",
+    "aggressive": "all 65535 TCP ports, deeper follow-up. Hours on a wide range. "
+                  "Still read-only: no DoS, no credential testing.",
+}
+
+EPILOG = """\
+quick start:
+  extscan quick 203.0.113.10                  one address, common ports
+  extscan standard 203.0.113.0/27             a range, the default depth
+  extscan aggressive targets.txt              every address in a file, all ports
+  extscan aggressive 203.0.113.0/27 --exclude 203.0.113.5
+
+A target is an IP address, a CIDR, a text file listing them (one per line),
+or a JSON scope file (see examples/scope.example.json). The report lands in
+runs/<run-id>/report.md.
+
+Only scan systems you are allowed to scan.
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="extscan",
-        description="Orchestrated external attack-surface scanning for authorised "
-                    "security assessments.",
-        epilog="Every run requires a scope file recording written authorisation. "
-               "See examples/scope.example.json.",
+        description="External attack-surface scanner: nmap discovery, per-service "
+                    "checks, follow-ups and a report, in one command.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--version", action="version", version=f"extscan {__version__}")
     ap.add_argument("--runs-dir", default=DEFAULT_RUNS_DIR,
@@ -506,13 +579,56 @@ def build_parser() -> argparse.ArgumentParser:
                     help="print the commands that would run, send no packets")
     ap.add_argument("--no-llm", action="store_true",
                     help="skip model-assisted analysis even if enabled in policy")
-    sub = ap.add_subparsers(dest="command", required=True)
+
+    # The same flags again, accepted after the command (`extscan quick X
+    # --dry-run`). SUPPRESS keeps a flag given before the command from being
+    # reset by the subparser's default.
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    for flag in ("--json", "--verbose", "--dry-run", "--no-llm"):
+        common.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
+    common.add_argument("--runs-dir", help=argparse.SUPPRESS)
+
+    class Commands(argparse._SubParsersAction):
+        def add_parser(self, name, **kwargs):
+            return super().add_parser(name, parents=[common], **kwargs)
+
+    ap.register("action", "parsers", Commands)
+    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     def add_run_arg(p):
         p.add_argument("run", help="run id, or 'latest'")
         p.add_argument("--scope", help="override the scope file for this invocation")
         p.add_argument("--policy", help="override the policy file")
-        p.add_argument("--profile", help="override the profile (quick|standard|thorough)")
+        p.add_argument("--profile", help=f"override the profile ({'|'.join(PROFILES)})")
+
+    def add_target_args(p, with_profile: bool):
+        p.add_argument("targets", nargs="*", metavar="TARGET",
+                       help="IP address, CIDR, targets file (one per line) or "
+                            "JSON scope file; several may be given")
+        p.add_argument("--scope", action="append", metavar="FILE",
+                       help="a scope or targets file; same as naming it as a TARGET")
+        p.add_argument("--exclude", action="append", metavar="IP|CIDR",
+                       help="never touch this address or range (repeatable)")
+        if with_profile:
+            p.add_argument("--profile", default="standard",
+                           choices=[*PROFILES, "thorough"], metavar="|".join(PROFILES))
+        p.add_argument("--tcp-ports", type=_tcp_ports, metavar="all|top|quick|LIST",
+                       help=TCP_PORTS_HELP)
+        p.add_argument("--policy", metavar="FILE",
+                       help="policy JSON overriding the profile (rates, tools, model)")
+        p.add_argument("--allow-private", action="store_true",
+                       help="permit internal and loopback targets (10/8, 192.168/16, 127/8...)")
+        p.add_argument("--max-hosts", type=int, metavar="N",
+                       help="refuse a scope larger than this (default 1024)")
+        p.add_argument("--name", help="label for the run and the report title")
+        p.add_argument("--id", help="explicit run id")
+
+    for profile in PROFILES:
+        p = sub.add_parser(profile, help=f"scan TARGET...: {PROFILE_HELP[profile]}")
+        add_target_args(p, with_profile=False)
+        p.add_argument("--rounds", type=int, default=2,
+                       help="how many times to re-queue newly raised follow-ups")
+        p.set_defaults(func=cmd_run, profile=profile)
 
     p = sub.add_parser("doctor", help="check which external tools are installed")
     p.set_defaults(func=cmd_doctor)
@@ -525,13 +641,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile", help="profile to base settings on")
     p.set_defaults(func=cmd_providers)
 
-    p = sub.add_parser("init", help="create a run from a scope file")
-    p.add_argument("--scope", required=True, help="path to the scope/authorisation file")
-    p.add_argument("--policy", help="optional policy JSON overlay")
-    p.add_argument("--profile", default="standard", choices=["quick", "standard", "thorough"])
-    p.add_argument("--tcp-ports", type=_tcp_ports, metavar="all|top|quick|LIST",
-                   help=TCP_PORTS_HELP)
-    p.add_argument("--id", help="explicit run id")
+    p = sub.add_parser("init", help="create a run without scanning, to drive stage by stage")
+    add_target_args(p, with_profile=True)
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("recon", help="subdomains and DNS checks for the scope's domains")
@@ -582,6 +693,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("gaps", help="show coverage gaps (what did not get checked)")
     add_run_arg(p)
     p.set_defaults(func=cmd_gaps)
+
+    p = sub.add_parser("log", help="show the audit log (every action taken in a run)")
+    add_run_arg(p)
+    p.add_argument("--action", action="append", metavar="PREFIX",
+                   help="only actions starting with this, e.g. http, command, "
+                        "scope.refused (repeatable)")
+    p.add_argument("--grep", metavar="TEXT", help="only events mentioning this text")
+    p.add_argument("--tail", type=int, metavar="N", help="only the last N events")
+    p.set_defaults(func=cmd_log)
 
     p = sub.add_parser("resume", help="continue an interrupted run")
     add_run_arg(p)
@@ -638,13 +758,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", default="")
     p.set_defaults(func=cmd_resolve)
 
-    p = sub.add_parser("run", help="init + recon + discover + probe + chase + screenshot + report")
-    p.add_argument("--scope", required=True)
-    p.add_argument("--policy")
-    p.add_argument("--profile", default="standard", choices=["quick", "standard", "thorough"])
-    p.add_argument("--tcp-ports", type=_tcp_ports, metavar="all|top|quick|LIST",
-                   help=TCP_PORTS_HELP)
-    p.add_argument("--id")
+    p = sub.add_parser("run", help="scan TARGET... with --profile (same as the "
+                                   "quick/standard/aggressive commands)")
+    add_target_args(p, with_profile=True)
     p.add_argument("--rounds", type=int, default=2)
     p.set_defaults(func=cmd_run)
 
@@ -653,6 +769,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    args.argv = list(sys.argv[1:] if argv is None else argv)
+    if getattr(args, "max_hosts", None) is not None and args.max_hosts < 1:
+        print("scope error: --max-hosts must be at least 1", file=sys.stderr)
+        return 2
     try:
         return args.func(args)
     except ScopeError as exc:
@@ -662,8 +782,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"not found: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        audit.log("cli.interrupted")
         print("\ninterrupted; run state is on disk and can be resumed", file=sys.stderr)
         return 130
+    finally:
+        audit.attach(None)
 
 
 if __name__ == "__main__":
