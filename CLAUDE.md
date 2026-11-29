@@ -21,7 +21,7 @@ chromium`; without them the browser scope test skips.
 ## Commands
 
 ```bash
-uv run python -m unittest discover -s tests -t .    # ~500 tests, ~25s, no network
+uv run python -m unittest discover -s tests -t .    # ~540 tests, ~35s, no network
 uv run ruff check .
 uv run python -m unittest tests.fuzz_failures -v    # fuzzer, several minutes
 FUZZ_EXAMPLES=1 uv run python -m unittest tests.fuzz_failures   # corpus replay only, ~1 min
@@ -54,10 +54,14 @@ A full lab scan takes about 8 minutes with nuclei, or 70 seconds with
 - Every action goes in the run's `audit.jsonl`. New code that sends anything
   (a request, a query, a command) calls `audit.log` first; `extscan/audit.py`
   lists the event names.
+- AI is on in every run unless `--no-llm` or the policy turns it off. A run
+  without it records a `Degradation`. The model only suggests: it names
+  paths, `safe_paths` in `extscan/llm/analyst.py` vets them, and extscan
+  sends a GET. Never let model output choose a host, a method or a severity.
 - No credential testing and no disruptive checks. This holds in every
   profile, `aggressive` included. The excluded nuclei tags
   and NSE scripts in `extscan/policy.py` are safety properties with tests in
   `tests/test_safety_invariants.py`.
-- Stdlib only at runtime. Dev tools (ruff, pytest, hypothesis) go in the
+- Stdlib only at runtime, apart from the `anthropic` SDK in the `llm` extra. Dev tools (ruff, pytest, hypothesis) go in the
   `dev` dependency group.
 - Open work is in `todo.md` and `docs/ROADMAP.md`.

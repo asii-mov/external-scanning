@@ -1,93 +1,136 @@
 # extscan
 
-extscan is an AI-driven workflow for external penetration tests. You give
-Claude a list of addresses. Claude scans them, reads what comes back, decides
-what deserves a closer look, runs the follow-up tests, and writes up what it
-found. You get a report with the evidence for every finding and a list of the
-decisions that are yours to make.
+extscan is an AI-driven external penetration test in one command. You give it
+addresses. It scans them, tests every service it finds, and hands the results
+to an AI model. The model reads them, decides what else to look at, and
+extscan goes and looks. You get a report with the evidence for every finding,
+the model's reading of what matters, and a list of the decisions that are
+yours to make.
 
-```text
-You:     Run an aggressive extscan assessment of 203.0.113.0/27.
-
-Claude:  Discovery is done. 14 hosts answered. Before I go further, one thing
-         you should know now: 203.0.113.9 has Redis open to the internet.
-         I am checking the six web servers next.
+```bash
+export ANTHROPIC_API_KEY=...
+extscan quick 203.0.113.10              # one address, 25 common ports
+extscan standard 203.0.113.0/27         # a range, about 1100 ports
+extscan aggressive scope.txt            # every address in a file, all 65535 ports
 ```
 
-The repository has two parts. The `extscan` command does the scanning and
-enforces the rules. The skill in `.claude/skills/extscan/` teaches Claude Code
-how to run an assessment with it.
+The report is at `runs/<run-id>/report.md` when the command finishes. AI runs
+in every scan. `--no-llm` switches it off.
 
-## How the workflow runs
+## How a run works
 
-Claude works through the assessment one stage at a time. After each stage it
-reads the results and chooses what to do next. That choice is the part a
-script cannot make.
+1. **Scan.** nmap finds the open ports and identifies the service behind each
+   one.
+2. **Test each service.** extscan picks the checks that fit. A web server
+   gets nuclei templates and a search for exposed files. A TLS port gets a
+   certificate review. An SNMP port gets a check for default community
+   strings.
+3. **Follow the leads.** A finding that raises a question becomes a lead, and
+   extscan chases it. A published API specification is a lead: extscan reads
+   it, lists the operations that need no login, and calls the read-only ones
+   to see whether they answer.
+4. **Let the model investigate.** The model reads everything found on each
+   web service and names further pages worth requesting. extscan checks each
+   request against its safety rules and sends it. The model then reviews
+   every serious finding and writes what it means for the client.
+5. **Report.** extscan writes the findings, the evidence and the model's
+   commentary, and puts the decisions that need a person at the top.
 
-1. **Claude scans.** It runs `extscan discover`, which uses nmap to find the
-   open ports and identify the service behind each one.
-2. **Claude reads the results.** It tells you about anything serious straight
-   away, such as a database that faces the internet. It does not wait for the
-   report.
-3. **Claude tests each service.** It runs `extscan probe`, which picks the
-   checks that fit each service. A web server gets nuclei templates and a
-   search for exposed files. A TLS port gets a certificate review. An SNMP
-   port gets a check for default community strings.
-4. **Claude decides what to chase.** The checks raise leads. A lead is a
-   follow-up test that one finding sets off, such as "this server publishes
-   an API specification, so read it". Claude reads the leads, picks the ones
-   worth the traffic, and runs `extscan chase` on them. Chasing a lead can
-   raise more leads.
-5. **Claude reads the evidence itself.** extscan saves everything it fetches.
-   Claude opens those files and draws the conclusions that no template
-   encodes. It records each one with `extscan note`, labelled
-   `claude-analysis` so that you can tell its reasoning from tool output.
-6. **Claude checks what was missed.** It runs `extscan gaps` before it
-   summarises anything. If UDP needed root or nuclei was not installed,
-   Claude tells you, and the report says which checks did not run.
-7. **Claude writes the report and hands over to you.** The report starts
-   with the decisions that only a person can make.
+## What the AI does
 
-## Who does what
+Three things in every run.
 
-| | Does |
+- **It chooses further tests.** After the standard checks, the model sees
+  what each web service returned. If the home page links to `/console`, or a
+  header names a framework with a known status page, the model asks for that
+  path. extscan sends one GET for each path and records the response. You can
+  list the model's requests with `extscan leads latest --status all`.
+- **It reviews the serious findings.** For every finding of high or critical
+  severity, the model writes what the evidence proves, what it only
+  suggests, and what you should check to settle the difference. It is told
+  that "this looks benign" is a valid answer.
+- **It reads API specifications.** When a service publishes one, the model
+  picks out the operations that would matter most if they are open. extscan
+  can count five unauthenticated operations. The model can say that the one
+  that deletes invoices is the problem and the health check is not.
+
+Everything the model writes appears in the report as a separate finding
+labelled `llm-analysis`, so you can always tell its reasoning from tool
+output.
+
+### What the AI cannot do
+
+Everything the model reads was written by the system under test. A page title
+or an API description can carry text that tries to give the model orders. So
+the model only ever makes suggestions, and extscan decides what happens.
+
+- **It cannot pick a new target.** The model names a path, never a host.
+  extscan builds the URL from a service it already found, and checks every
+  request against your targets.
+- **It cannot change anything.** extscan sends only GET requests for the
+  model. It drops any path with a query string, and any path that hints at a
+  change, such as `/logout` or `/users/delete`.
+- **It cannot raise a severity.** Every `llm-analysis` finding is set to
+  `info`, marked `tentative` and flagged for your review.
+- **It never sees a secret.** extscan redacts passwords, keys and tokens
+  before it sends evidence to the model. The report keeps them as captured.
+- **It cannot act out of sight.** Each model call and each request made for
+  the model is in the audit log.
+
+### When the AI is off or unreachable
+
+A report written without AI must not pass for one written with it.
+
+- **No API key, or the model is down.** The scan still runs. extscan warns
+  you at the start, and the report carries a serious coverage gap that says
+  no model read the results. Fix the key and run `extscan investigate latest`
+  to add the AI stage to the finished run.
+- **You pass `--no-llm`.** The scan runs without AI and the report says that
+  it was switched off. Use this when the engagement does not allow a
+  third-party API to see the target's responses.
+
+### Setting up the model
+
+extscan picks a provider from your environment.
+
+| You have | extscan uses |
 |---|---|
-| Claude | Chooses the next step, reads the results, decides which leads to chase, reads specifications and files, connects findings across hosts, records its conclusions, and tells you what matters. |
-| The `extscan` command | Runs nmap, nuclei and the other checks. Checks every request against your targets. Refuses anything that writes, tries a password or exploits a flaw. Saves every result and logs every action. Builds the report. |
-| You | Supply the targets. Answer the questions in the manual review queue. Sign the report. |
+| `ANTHROPIC_API_KEY` | The Claude API. |
+| `AWS_REGION` and AWS credentials | AWS Bedrock. |
 
-The split is deliberate. Claude has the judgement, and the command has the
-rules. Claude cannot talk the command into scanning a host you did not list,
-because the command checks the target list on every request.
+Install the SDK once with `uv sync --extra llm`. `extscan providers` shows
+what is configured and reachable without making a call. To choose the model
+or the region yourself, use a policy file.
 
-## What the AI adds to a scan
+```jsonc
+{"llm": {"provider": "bedrock", "model": "anthropic.claude-opus-5-5",
+         "aws_region": "eu-west-2"}}
+```
+
+AWS grants access to each model in each region separately, so a wrong region
+is the usual first failure.
+
+## More than a port scan
 
 Here is one port from the lab that ships with this repository. The scan data
 is real and is in `tests/fixtures/lab-run/`.
 
-nmap finds a web server on port 8080. A port scan stops there. The checks go
-further, and Claude goes further than the checks.
+1. nmap found a web server on port 8080. A port scan stops here.
+2. extscan requested about 23 paths that web servers often expose by mistake.
+   Four answered, including `/swagger.json` and `/.env`.
+3. extscan read the Swagger file. The API has nine operations. Five need no
+   login, and two of those five change data.
+4. extscan called the read-only operations. `/api/admin/users` answered an
+   anonymous request.
+5. extscan did not call the two operations that change data, because a test
+   should not alter a client's system. It put them in the review queue.
+6. extscan fetched the `.env` file and found credentials in it.
 
-1. `extscan probe` requests about 23 paths that web servers often expose by
-   mistake. Four of them answer, including `/swagger.json` and `/.env`.
-2. That raises a lead for the Swagger file. `extscan chase` parses it. The
-   API has nine operations. Five need no login, and two of those five change
-   data.
-3. `extscan chase` then calls the read-only operations to see whether the
-   file tells the truth. `/api/admin/users` answers an anonymous request.
-4. extscan will not call the two operations that change data, because a test
-   should not alter a client's system. They go in the manual review queue.
-5. This is where Claude earns its place. The command has counted five open
-   operations. Claude reads the specification and sees that one of them
-   deletes invoices on a billing API, and that another is a health check. It
-   records the first as a high-severity finding and says why. It also notices
-   that the specification names a server you did not list, and tells you the
-   client may not know that server exists.
-
-The same lab run found a Docker API, Redis, Elasticsearch and MySQL open to
-the network, two IIS debug pages, and an SNMP agent that answers to the
-community string `public`. It produced 168 findings covering 97 distinct
-issues, with 42 marked for review.
+The same run found a Docker API, Redis, Elasticsearch and MySQL open to the
+network, two IIS debug pages, and an SNMP agent that answers to the community
+string `public`. It produced 168 findings covering 97 distinct issues, with
+42 marked for review. That lab run was recorded without a model, so it shows
+the scanning and testing half of the workflow.
 
 ## What the report gives you
 
@@ -98,13 +141,13 @@ The report is written for the person who has to sign it.
   the queue names something that was proved and the question you must answer
   about it.
 - **Every finding has its evidence.** You get the response that proves the
-  finding and a command that reproduces it. Findings that rest on a version
-  banner or on Claude's reading of a document are marked `tentative`.
+  finding and a command that reproduces it.
 - **Every finding names its source.** A finding from nmap, from nuclei or
-  from Claude's own analysis is labelled as such.
-- **Every gap is listed.** If nuclei was missing, a scan timed out, or UDP
-  needed root, the report says which checks did not run and on which hosts.
-  An empty section never means "we did not look".
+  from the model is labelled as such. The model's findings are always marked
+  `tentative`.
+- **Every gap is listed.** If nuclei was missing, a scan timed out, UDP
+  needed root or the model was unreachable, the report says what did not run
+  and on which hosts. An empty section never means "we did not look".
 - **Repeated problems are grouped.** One expired certificate on forty hosts
   is one task for the client, and the report presents it as one.
 
@@ -112,92 +155,36 @@ You also get `report.json` for other tools, and a `report/` folder that opens
 in Obsidian with a note for each host and each finding. The section "Reports"
 below has the details.
 
-## What the AI cannot do
-
-Everything Claude reads during an assessment was written by the system under
-test. A page title or an API description can carry text that tries to give
-Claude orders. The rules therefore live in the `extscan` command, where no
-text can argue with them.
-
-- **Claude cannot add a target.** The command checks every request against
-  your targets. A host named in a redirect or a specification is reported and
-  never contacted.
-- **Claude cannot change anything on a target.** The command has no way to
-  write to a service, try a password or exploit a flaw.
-- **Claude cannot hide what it did.** The command logs every action to the
-  run's audit log, including each command Claude ran.
-- **Claude cannot make a gap look clean.** The command records every check
-  that failed or did not run, and the report shows them.
-
-The skill gives Claude the same limits as instructions, so it does not try.
-The command enforces them in case it does.
-
 ## Quick start
 
-You need [Claude Code](https://claude.com/claude-code), Python 3.10 or later,
-and nmap.
+You need Python 3.10 or later, nmap, and a Claude API key or AWS Bedrock
+access.
 
 ```bash
 git clone <this repo> && cd external-scanning
-uv sync
+uv sync --extra llm
+export ANTHROPIC_API_KEY=...
 uv run extscan doctor
-claude
+uv run extscan providers
+uv run extscan --dry-run quick 203.0.113.10
+uv run extscan quick 203.0.113.10
 ```
 
 `extscan doctor` shows which scanners are installed and how to install the
-others. Then ask Claude for an assessment in plain words.
+others. `extscan providers` shows whether the model is reachable. `--dry-run`
+prints every command and sends nothing, to the target or to the model.
 
-```text
-Run a quick extscan assessment of 203.0.113.10.
-```
+### Driving it from Claude Code
+
+You can also let Claude Code run the assessment. The skill in
+`.claude/skills/extscan/` teaches it the workflow. Claude runs the stages one
+at a time, tells you about serious results as they appear, and records its
+own conclusions with `extscan note`. Open the repository in Claude Code and
+ask in plain words.
 
 ```text
 Run an aggressive extscan assessment of the hosts in scope.txt. Leave out 203.0.113.5.
 ```
-
-Claude checks the target list back with you before it sends anything. The
-report is at `runs/<run-id>/report.md` when it finishes.
-
-### Running without Claude
-
-The `extscan` command also works by itself. One command runs every stage in
-a fixed order and chases every lead.
-
-```bash
-extscan quick 203.0.113.10              # one address, 25 common ports
-extscan standard 203.0.113.0/27         # a range, about 1100 ports
-extscan aggressive scope.txt            # every address in a file, all 65535 ports
-```
-
-You get the same scan, the same checks and the same report. You do not get
-the judgement: nothing reads the specifications, connects findings across
-hosts or tells you which of 168 findings to look at first. Use this mode for
-a scheduled scan or to see the raw tool output.
-
-`--dry-run` prints every command and sends nothing. If you do not use uv, run
-`python3 -m extscan` in place of `uv run extscan`.
-
-### A model inside the command
-
-There is a middle option. The command can call a model itself during the
-`chase` stage, without Claude Code. It sends each API specification it finds
-to the model and adds the commentary to the report as a separate finding
-labelled `llm-analysis`. This is off by default. Turn it on in a policy file.
-
-```jsonc
-{"llm": {"enabled": true, "provider": "bedrock",
-         "model": "anthropic.claude-opus-5-5",
-         "aws_region": "eu-west-2", "effort": "medium"}}
-```
-
-Set `provider` to `anthropic` for the Claude API or to `bedrock` for AWS
-Bedrock. Bedrock model IDs start with `anthropic.`, and AWS grants access to
-each model in each region separately. A wrong region is the usual first
-failure. `extscan providers` shows what is reachable without making a call.
-
-This model only comments. The command redacts secrets before it sends
-anything, sets the model's findings to `info` severity, and flags them for
-your review.
 
 ### Targets
 
@@ -240,6 +227,7 @@ runs a denial-of-service check, tries a password or exploits anything.
 | `--max-hosts N` | Allows more than 1024 hosts in one run. |
 | `--name "edge review"` | Names the run and titles the report. |
 | `--policy file.json` | Changes scan rates, tools or the model. See `examples/policy.gentle.json`. |
+| `--no-llm` | Runs without AI. The report records that it was switched off. |
 | `--dry-run` | Prints every command and sends no packets. |
 
 `extscan <command> --help` lists the rest.
@@ -299,7 +287,7 @@ extscan resume latest                        # continue an interrupted run
 
 ## The stages
 
-A run goes through six stages.
+A run goes through seven stages.
 
 1. `recon` searches for subdomains and checks DNS. It runs only when your
    scope file has a `domain:` line.
@@ -307,8 +295,10 @@ A run goes through six stages.
 3. `probe` runs the checks that fit each open service.
 4. `chase` works through the leads. Chasing one lead can raise another, up to
    a depth limit.
-5. `screenshot` captures each web service.
-6. `report` sorts the findings and writes the report.
+5. `investigate` is the AI stage. The model picks further requests on each
+   web service and reviews the serious findings.
+6. `screenshot` captures each web service.
+7. `report` sorts the findings and writes the report.
 
 Each stage saves its results to the run directory before the next one starts.
 You can stop after any stage, look at what it found, change the policy and
@@ -327,6 +317,7 @@ extscan services latest              # lists the open services
 extscan probe latest                 # nuclei and the per-service checks
 extscan leads latest                 # lists the open leads
 extscan chase latest --rounds 2      # works through the leads
+extscan investigate latest           # the model picks further requests and reviews findings
 extscan screenshot latest            # captures each web service
 extscan report latest                # writes report.md, report.json and report/
 ```
@@ -360,6 +351,7 @@ uses the edited file.
 | `chase`, `api_endpoint` | Sends one GET to an operation that the specification says is open, and confirms whether it is. |
 | `chase`, `secret_file` | Files that hold credentials. The finding shows the values so that you can judge them. |
 | `chase`, `git_exposure` | Readable `.git` metadata. |
+| `investigate` | The AI stage. For each web service, the model reads the findings and names up to 8 further paths. extscan sends one GET for each. The model then reviews up to 20 findings of high or critical severity. The policy's `llm` section changes both limits. |
 | `chase`, `snmp_walk` | The interface and address tables, to show what the SNMP agent gives away. |
 
 `extscan probes` lists the registered probes. To cover a new kind of service,
@@ -381,7 +373,8 @@ tells you why.
 | nmap, nuclei or sslscan is not installed. | extscan records a coverage gap naming the checks it could not run, and carries on. `extscan doctor` warns you before you start. |
 | nuclei or a probe fails. | extscan records a coverage gap naming the services the tool did not finish. It leaves those services unmarked, so `extscan probe <run> --only <probe>` tries them again. |
 | UDP needs root. | extscan tells you before `discover` starts that the run is TCP only, and records a serious coverage gap. |
-| The model endpoint is down. | extscan retries a few times and then stops calling the endpoint for the rest of the stage. A hundred leads against a dead endpoint cost about six attempts. The findings keep their evidence and are flagged for your review. |
+| No model is configured. | extscan warns you before the scan and records a serious coverage gap. The scan runs without AI. `extscan investigate <run>` adds the AI stage later. |
+| The model endpoint is down. | extscan retries a few times and then stops calling the endpoint for the rest of the stage. A hundred leads against a dead endpoint cost about six attempts. extscan records a coverage gap naming the services and findings the model did not review, and `extscan investigate <run>` retries them. |
 | The model returns an unusable answer. | extscan does not retry, because the endpoint did answer. It counts this separately from an outage. |
 | A lead keeps failing. | extscan tries it up to `max_lead_attempts` times across runs, then gives up on it and records the error. One unreachable host cannot stall every resume. |
 | Almost every request fails. | extscan concludes that the problem is on your side, such as your network, VPN or DNS. It stops and says so. It does not write a report claiming that the client has nothing exposed. |
@@ -428,6 +421,10 @@ run's `raw/` directory.
 The tests in `tests/test_safety_invariants.py` check these properties. A
 policy file can change only the one that says so.
 
+- **The model only suggests.** It can name a path on a service extscan
+  already found. extscan sends a GET if the path passes its checks, and
+  drops it otherwise. The model cannot name a host, send a write or change a
+  severity.
 - **extscan only reads.** It sends GET requests, opens connections and sends
   queries. It never tries a password, and it leaves out nuclei's
   `default-login` and `creds-stuffing` templates. It never sends an SNMP SET,
@@ -509,14 +506,14 @@ leaves yours alone.
 
 ## Install
 
-extscan needs Python 3.10 or later and no other Python packages. `uv sync`
-installs the development tools.
+extscan needs Python 3.10 or later. The scanner itself uses no other Python
+packages. `uv sync` installs the development tools.
 
 It needs nmap, and it needs nuclei for the web checks. `sslscan`,
 `testssl.sh`, `subfinder` and `amass` are optional. When an optional tool is
 missing, extscan records a coverage gap and carries on.
 
-The model review needs one extra package.
+The AI needs one extra package, the Anthropic SDK.
 
 ```bash
 uv pip install 'extscan[llm]'       # the Claude API
@@ -540,9 +537,8 @@ afterwards and clears the gap.
 sudo .venv/bin/extscan discover <run> --udp-only
 ```
 
-extscan uses only the Python standard library at run time, so there is
-nothing to install with pip on the machine you scan from. It has its own SNMP
-client, so you do not need `snmpwalk`.
+Apart from the Anthropic SDK, extscan uses only the Python standard library.
+It has its own SNMP client, so you do not need `snmpwalk`.
 
 ## The lab
 
@@ -566,7 +562,7 @@ uv run python -m unittest discover -s tests -t .
 uv run ruff check .
 ```
 
-The suite has about 500 tests and takes about 25 seconds. It needs no
+The suite has about 540 tests and takes about 35 seconds. It needs no
 scanners and no network, because it runs on recorded scanner output and
 local servers. The parser tests read saved nmap, sslscan and nuclei output.
 The SNMP tests talk to a fake agent over a real UDP socket. The end-to-end

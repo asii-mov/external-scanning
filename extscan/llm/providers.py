@@ -252,11 +252,29 @@ class BedrockProvider(_AnthropicSDKProvider):
             return client_class(aws_region=self.region)
 
 
+def _auto_provider(policy) -> str:
+    """Pick a provider from the credentials that are present."""
+    env = os.environ
+    if env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN"):
+        return "anthropic"
+    region = policy.aws_region or env.get("AWS_REGION") or env.get("AWS_DEFAULT_REGION")
+    aws_identity = (policy.aws_profile or env.get("AWS_PROFILE")
+                    or env.get("AWS_ACCESS_KEY_ID") or env.get("AWS_BEARER_TOKEN_BEDROCK"))
+    if region and aws_identity:
+        return "bedrock"
+    raise LLMUnavailable(
+        "no model credentials found. Set ANTHROPIC_API_KEY for the Claude API, "
+        "or AWS_REGION and AWS credentials for Bedrock. Pass --no-llm to run "
+        "without AI on purpose.")
+
+
 def build_provider(policy) -> Provider | None:
     """Construct the provider named by an LLMPolicy, or None when disabled."""
     name = (policy.provider or "none").lower()
     if not policy.enabled or name in ("none", "", "off", "disabled"):
         return None
+    if name == "auto":
+        name = _auto_provider(policy)
     if name in ("anthropic", "api", "claude"):
         return AnthropicAPIProvider(
             model=policy.model or DEFAULT_API_MODEL,
@@ -271,7 +289,7 @@ def build_provider(policy) -> Provider | None:
             max_retries=policy.sdk_retries,
         )
     raise ValueError(
-        f"unknown llm.provider {policy.provider!r}; expected 'anthropic', "
+        f"unknown llm.provider {policy.provider!r}; expected 'auto', 'anthropic', "
         "'bedrock' or 'none'"
     )
 

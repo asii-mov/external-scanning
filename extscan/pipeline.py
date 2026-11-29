@@ -16,7 +16,7 @@ from . import chase as chase_mod
 from . import probes as probes_mod
 from . import report as report_mod
 from . import screenshots as shots_mod
-from .models import Finding, Lead
+from .models import Finding, Lead, severity_rank
 from .policy import Policy
 from .probes import ProbeContext
 from .resilience import (
@@ -637,6 +637,129 @@ def make_report(store: Store, scope: Scope, runner: Runner | None = None) -> dic
             "review_items": len(triaged.review_queue)}
 
 
+AI_ORIGIN = "llm-analysis"
+
+
+def _service_evidence(svc, findings: list[Finding]) -> str:
+    """What the checks found on one service, as text for the model."""
+    lines = [f"{svc.base_url()}  ({' '.join(x for x in (svc.name, svc.product, svc.version) if x)})"]
+    order = sorted(findings, key=lambda f: -severity_rank(f.severity))
+    for f in order[:40]:
+        lines.append(f"\n[{f.severity}] {f.title}  (source: {f.source})")
+        if f.evidence:
+            lines.append(f.evidence[:600])
+    return "\n".join(lines)
+
+
+@audit.stage("investigate")
+def investigate(store: Store, scope: Scope, policy: Policy, runner: Runner,
+                llm=None) -> dict:
+    """The AI stage: the model reads the results and directs further work.
+
+    For each web service the model reads what the checks found and names
+    further paths worth requesting. extscan vets each path, sends one GET,
+    and records what came back. The model then reviews the most serious
+    findings and says what each one means. Everything it writes is a
+    separate `llm-analysis` finding, flagged for review.
+
+    A service or finding the model did not get to is a coverage gap, and is
+    left unmarked so the next `investigate` retries it.
+    """
+    from .llm.analyst import LLM_SOURCE, analyse_finding, propose_paths
+
+    cfg = policy.llm
+    if runner.dry_run:
+        print("→ investigate: skipped in a dry run (nothing is sent to a model)")
+        return {"skipped": "dry run"}
+    if llm is None:
+        print("→ investigate: no model, so no AI review of the results")
+        return {"skipped": "no model"}
+
+    print(f"→ investigate: {llm.provider.name} / {getattr(llm.provider, 'model', '?')}")
+    ctx = ProbeContext(scope=scope, policy=policy, runner=runner, llm=llm)
+    findings = store.findings()
+    missed_services: list[str] = []
+    proposed = fetched = commentary = 0
+
+    web = [s for s in store.services() if s.is_http][:cfg.max_services]
+    if cfg.propose_paths:
+        known = {"/", *policy.http.paths}
+        for svc in web:
+            key = f"paths:{svc.id}"
+            if store.is_done("investigate", key):
+                continue
+            if not llm.healthy:
+                missed_services.append(svc.host)
+                continue
+            mine = [f for f in findings
+                    if f.host == svc.host and f.port == svc.port and f.source != LLM_SOURCE]
+            answer = propose_paths(
+                llm, host=svc.host, port=svc.port, base_url=svc.base_url(),
+                evidence=_service_evidence(svc, mine), known=known,
+                limit=cfg.max_paths_per_service)
+            if answer is None:
+                missed_services.append(svc.host)
+                print(f"  [{svc.host}:{svc.port}] no answer from the model")
+                continue
+            paths, note = answer
+            if note is not None:
+                commentary += store.add_findings([note])
+            base = svc.base_url().rstrip("/")
+            leads = [Lead(kind="web_paths", host=svc.host, port=svc.port, url=base + path,
+                          reason=f"The model asked to see {path} after reading what "
+                                 "the checks found on this service.",
+                          origin=AI_ORIGIN, depth=1) for path in paths]
+            proposed += store.add_leads(leads, max_total=policy.max_leads_per_run)
+            store.checkpoint("investigate", key)
+            print(f"  [{svc.host}:{svc.port}] model asked for {len(paths)} path(s)"
+                  + (f": {', '.join(paths)}" if paths else ""))
+
+        for lead in [ld for ld in store.leads("open") if ld.origin == AI_ORIGIN]:
+            result = chase_mod.chase(ctx, lead)
+            failed = result.note.startswith(("handler error", "scope refusal", "no response"))
+            store.update_lead(lead.id, status="failed" if failed else "done",
+                              note=result.note[:500], attempts=lead.attempts + 1)
+            fetched += store.add_findings(result.findings)
+            print(f"  [ai] GET {lead.url} -> {result.note[:100]}")
+
+    threshold = severity_rank(cfg.analyse_findings_above)
+    serious = sorted(
+        (f for f in store.findings()
+         if f.source != LLM_SOURCE and severity_rank(f.severity) > threshold
+         and not store.is_done("investigate", f"finding:{f.id}")),
+        key=lambda f: -severity_rank(f.severity))
+    unreviewed = max(0, len(serious) - cfg.max_finding_reviews)
+    for f in serious[:cfg.max_finding_reviews]:
+        note = analyse_finding(llm, f) if llm.healthy else None
+        if note is None:
+            unreviewed += 1
+            continue
+        commentary += store.add_findings([note])
+        store.checkpoint("investigate", f"finding:{f.id}")
+        print(f"  [ai] reviewed: {f.title[:90]}")
+
+    store.remove_degradations(lambda d: d.stage == "investigate")
+    if missed_services or unreviewed:
+        store.add_degradation(Degradation(
+            stage="investigate", component=f"llm:{llm.provider.name}",
+            reason=(llm.stats.last_error or "the model did not answer every request, "
+                    "or the review limit was reached")[:200],
+            impact=f"The AI did not review {len(missed_services)} web service(s) and "
+                   f"{unreviewed} serious finding(s). Those carry tool evidence only, "
+                   "and no model chose follow-up requests for those services.",
+            hosts=sorted(set(missed_services)),
+            remedy="Run `extscan investigate <run>` again. It retries what was missed. "
+                   "Raise llm.max_finding_reviews to review more findings.",
+        ))
+        print(f"  ! AI review incomplete: {len(missed_services)} service(s), "
+              f"{unreviewed} finding(s) not reviewed")
+    store.mark_stage("investigate", paths_requested=proposed, findings=fetched,
+                     commentary=commentary, services_missed=len(missed_services),
+                     findings_unreviewed=unreviewed, model=llm.stats.to_dict())
+    return {"paths_requested": proposed, "findings": fetched, "commentary": commentary,
+            "services_missed": len(missed_services), "findings_unreviewed": unreviewed}
+
+
 def run_all(store: Store, scope: Scope, policy: Policy, runner: Runner,
             rounds: int = 2, llm=None) -> dict:
     out = {"doctor": doctor()}
@@ -645,6 +768,7 @@ def run_all(store: Store, scope: Scope, policy: Policy, runner: Runner,
     out["discover"] = discover(store, scope, policy, runner)
     out["probe"] = probe(store, scope, policy, runner)
     out["chase"] = chase_leads(store, scope, policy, runner, rounds=rounds, llm=llm)
+    out["investigate"] = investigate(store, scope, policy, runner, llm=llm)
     out["screenshot"] = screenshot(store, scope, policy, dry_run=runner.dry_run)
     out["report"] = make_report(store, scope, runner)
     return out

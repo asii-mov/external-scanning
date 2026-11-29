@@ -70,10 +70,28 @@ def _policy_for(store: Store, args) -> Policy:
 
 
 def _llm_for(store: Store, policy: Policy, args):
-    """Build the model client, or None. Never fails a scan over a model."""
-    if getattr(args, "no_llm", False):
+    """Build the model client. AI runs unless it is switched off.
+
+    Returns None when it is off or cannot be reached, and records why as a
+    coverage gap, so a report written without AI never looks like one
+    written with it. Never fails a scan over a model.
+    """
+    if getattr(args, "dry_run", False):
         return None
-    if not policy.llm.enabled:
+    store.remove_degradations(lambda d: d.stage == "llm")
+    off = ""
+    if getattr(args, "no_llm", False):
+        off = "--no-llm was passed"
+    elif not policy.llm.enabled or policy.llm.provider.lower() in ("none", "", "off", "disabled"):
+        off = "the policy turns the model off"
+    lost = ("No model read the results. The AI-chosen follow-up requests, the review "
+            "of serious findings and the API specification commentary did not run.")
+    if off:
+        store.add_degradation(Degradation(
+            stage="llm", component="llm:off", reason=f"AI analysis was switched off: {off}",
+            impact=lost, remedy="Run `extscan investigate <run>` without --no-llm.",
+        ))
+        print(f"  AI analysis is off ({off})")
         return None
     try:
         from .llm import build_client
@@ -82,17 +100,16 @@ def _llm_for(store: Store, policy: Policy, args):
     except Exception as exc:
         store.add_degradation(Degradation(
             stage="llm", component=f"llm:{policy.llm.provider}",
-            reason=f"{type(exc).__name__}: {exc}"[:300],
-            impact="Model-assisted commentary was requested but no model could be "
-                   "reached, so findings carry deterministic evidence only.",
-            remedy="Check `extscan providers`, then re-run `extscan chase <run>`.",
+            reason=f"{type(exc).__name__}: {exc}"[:300], impact=lost, severity="serious",
+            remedy="Set ANTHROPIC_API_KEY and install the SDK with `uv sync --extra llm` "
+                   "(`extscan providers` shows what is missing), then run "
+                   "`extscan investigate <run>`. Pass --no-llm to run without AI on purpose.",
         ))
-        print(f"  ! model unavailable: {str(exc)[:200]}")
-        print("    continuing with deterministic analysis only")
+        print(f"  !! AI analysis cannot run: {str(exc)[:300]}")
+        print("     The scan continues without it and the report records the gap.")
+        print("     Fix it and run `extscan investigate <run>`, or pass --no-llm.")
         return None
-    if client is not None:
-        print(f"  model: {client.provider.name} / "
-              f"{getattr(client.provider, 'model', '?')}")
+    print(f"  model: {client.provider.name} / {getattr(client.provider, 'model', '?')}")
     return client
 
 
@@ -227,6 +244,17 @@ def cmd_chase(args) -> int:
                                   llm=_llm_for(store, policy, args))
     _emit({"chase": result, "counts": store.counts()}, args.json,
           lambda d: print(f"\n{json.dumps(d['counts'], indent=2)}"))
+    return 0
+
+
+def cmd_investigate(args) -> int:
+    store = _open(args)
+    scope = _scope_for(store, args)
+    policy = _policy_for(store, args)
+    result = pipeline.investigate(store, scope, policy, _runner(store, args),
+                                  llm=_llm_for(store, policy, args))
+    _emit({"investigate": result, "counts": store.counts()}, args.json,
+          lambda d: print(f"\n{json.dumps(d['investigate'], indent=2)}"))
     return 0
 
 
@@ -450,9 +478,10 @@ def cmd_resume(args) -> int:
     out = {}
     out["discover"] = pipeline.discover(store, scope, policy, runner, resume=True)
     out["probe"] = pipeline.probe(store, scope, policy, runner)
+    llm = _llm_for(store, policy, args)
     out["chase"] = pipeline.chase_leads(store, scope, policy, runner,
-                                        rounds=args.rounds,
-                                        llm=_llm_for(store, policy, args))
+                                        rounds=args.rounds, llm=llm)
+    out["investigate"] = pipeline.investigate(store, scope, policy, runner, llm=llm)
     out["screenshot"] = pipeline.screenshot(store, scope, policy, dry_run=runner.dry_run)
     out["report"] = pipeline.make_report(store, scope, runner)
 
@@ -503,7 +532,7 @@ def cmd_providers(args) -> int:
 
     def human(d):
         c = d["configured"]
-        state = "enabled" if c["enabled"] else "disabled (deterministic scanning only)"
+        state = "on" if c["enabled"] else "off (switched off in the policy)"
         print(f"Model-assisted analysis: {state}")
         if c["enabled"]:
             print(f"  provider: {c['provider']}   model: {c['model']}   "
@@ -512,10 +541,9 @@ def cmd_providers(args) -> int:
         for row in d["providers"]:
             mark = "OK " if row["available"] else "-- "
             print(f"  {mark} {row['provider']:<12} {row['detail']}")
-        if not c["enabled"]:
-            print("\nTo enable, set llm.enabled and llm.provider in a policy file:")
-            print('  {"llm": {"enabled": true, "provider": "bedrock", '
-                  '"aws_region": "eu-west-2"}}')
+        print("\nAI is on by default. `provider: auto` uses the Claude API when "
+              "ANTHROPIC_API_KEY is set,\nand Bedrock when AWS_REGION and AWS "
+              "credentials are. --no-llm switches it off for one run.")
 
     _emit(data, args.json, human)
     return 0
@@ -558,6 +586,9 @@ A target is an IP address, a CIDR, or a scope file: a text file with one
 target per line, plus optional settings such as `exclude: 203.0.113.5`
 (see examples/scope.example.txt). The report lands in runs/<run-id>/report.md.
 
+AI runs in every scan. Set ANTHROPIC_API_KEY (or AWS credentials for Bedrock)
+and install the SDK with `uv sync --extra llm`. `--no-llm` switches AI off.
+
 Only scan systems you are allowed to scan.
 """
 
@@ -565,8 +596,8 @@ Only scan systems you are allowed to scan.
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="extscan",
-        description="External attack-surface scanner: nmap discovery, per-service "
-                    "checks, follow-ups and a report, in one command.",
+        description="AI-driven external penetration test: nmap discovery, per-service "
+                    "checks, follow-ups chosen by a model, and a report.",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -578,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run", action="store_true",
                     help="print the commands that would run, send no packets")
     ap.add_argument("--no-llm", action="store_true",
-                    help="skip model-assisted analysis even if enabled in policy")
+                    help="run without AI (it is on by default)")
 
     # The same flags again, accepted after the command (`extscan quick X
     # --dry-run`). SUPPRESS keeps a flag given before the command from being
@@ -680,6 +711,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rounds", type=int, default=2,
                    help="how many times to re-queue newly raised leads")
     p.set_defaults(func=cmd_chase)
+
+    p = sub.add_parser("investigate", help="AI stage: the model picks further requests "
+                                           "and reviews serious findings")
+    add_run_arg(p)
+    p.set_defaults(func=cmd_investigate)
 
     p = sub.add_parser("screenshot", help="screenshot web services for the report vault")
     add_run_arg(p)

@@ -39,7 +39,7 @@ truth.
 | What | Where |
 |---|---|
 | CLI entry point | `extscan/cli.py` |
-| Stages: discover, probe, chase, report | `extscan/pipeline.py` |
+| Stages: discover, probe, chase, investigate (the AI stage), report | `extscan/pipeline.py` |
 | Per-service probes (one function per service family) | `extscan/probes.py` |
 | Tool adapters (nmap, nuclei, sslscan, SNMP, IIS, subdomains) | `extscan/tools/` |
 | Defaults, profiles, excluded NSE scripts and nuclei tags | `extscan/policy.py` |
@@ -50,7 +50,7 @@ truth.
 | Report rendering (`report.md`, `report.json`) | `extscan/report.py` |
 | Obsidian vault: the pentest narrative, host and finding notes | `extscan/vault.py` |
 | Web screenshots (optional Playwright), per-request scope guard | `extscan/screenshots.py` |
-| Optional model-assisted analysis | `extscan/llm/` |
+| The AI: model client, prompts, vetting of model-chosen paths | `extscan/llm/` |
 
 ## Tests and test data
 
@@ -59,6 +59,7 @@ truth.
 | Unit and integration tests | `tests/test_*.py` |
 | Failed and missing tools must be gaps, never clean passes | `tests/test_coverage_gaps.py` |
 | Safety properties (no DoS, no credential testing, screenshots in scope) | `tests/test_safety_invariants.py` |
+| AI stage: model-chosen requests, finding review, on by default | `tests/test_investigate.py` |
 | Audit log: invocations, stages, commands, requests, refusals | `tests/test_audit.py` |
 | Vault links, ordering, unredacted evidence, hostile text, screenshot stage | `tests/test_vault.py` |
 | Failure-state fuzzer (opt-in, several minutes) | `tests/fuzz_failures.py` |

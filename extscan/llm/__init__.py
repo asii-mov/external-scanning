@@ -1,10 +1,11 @@
-"""Model-assisted analysis, with the failure path as the designed path.
+"""The AI in an extscan run, with the failure path as the designed path.
 
 `LLMClient.analyse` never raises for an outage. It returns `None`, records why,
 and the caller carries on with deterministic findings plus a human-review flag.
-That is the whole contract, and it is what makes the model optional rather than
-load-bearing: a run with the endpoint down produces the same findings as a run
-without the feature configured, minus the commentary, and says so in the report.
+That is the whole contract. The model runs in every scan unless it is switched
+off, and a scan must still finish when the endpoint is down: it produces the
+tool findings, records a coverage gap for what the model did not review, and
+says so in the report.
 
 What happens when the model is unreachable, in order:
 

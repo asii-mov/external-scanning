@@ -15,6 +15,8 @@ that means nothing depends on it.
 
 from __future__ import annotations
 
+import re
+
 from extscan.models import Finding
 
 from .base import Analysis
@@ -186,3 +188,82 @@ def analyse_finding(client, finding: Finding) -> Finding | None:
         deterministic_severity=finding.severity,
         tags=[*finding.tags[:4]],
     )
+
+
+PATHS_QUESTION = """\
+An external scan examined this web service. Below is what it found.
+
+Name further URL paths on this same service that are worth one read-only GET \
+request each, because the results suggest they exist and would show what the \
+service exposes: an admin console, an API root, a version or status page, a \
+backup or configuration file, documentation the application links to.
+
+Put each path in `suggested_followups`, one per item, as a bare path that \
+starts with `/`, with no host, query string or commentary. Use the other \
+fields as usual to say what you make of the service. List only paths the \
+evidence gives a reason for. An empty list is a good answer when nothing \
+stands out. Never name a path that could change or delete anything."""
+
+# Letters, digits and the unreserved punctuation only. No query string, no
+# percent-encoding, no backslash: nothing that can change the host, smuggle a
+# parameter or encode a traversal.
+_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/\-]{1,160}$")
+
+# A GET should be safe. Applications that break that rule tend to do it at
+# paths named like these, so the model does not get to request them.
+_STATE_CHANGING = frozenset({
+    "delete", "remove", "destroy", "drop", "purge", "wipe", "erase", "truncate",
+    "reset", "restore", "revert", "logout", "signout", "logoff", "shutdown", "restart",
+    "reboot", "stop", "kill", "halt", "disable", "enable", "install", "uninstall",
+    "setup", "upgrade", "update", "migrate", "exec", "execute", "run", "cmd", "command",
+    "shell", "eval", "create", "add", "new", "edit", "write", "save", "upload",
+    "import", "send", "pay", "transfer", "approve", "reject", "cancel", "unsubscribe",
+})
+
+
+def safe_paths(suggestions: list[str], known: set[str], limit: int) -> list[str]:
+    """Reduce a model's suggestions to paths extscan is willing to GET.
+
+    The model read text the target wrote, so its output is treated as
+    attacker-influenced. A suggestion survives only as a plain path on the
+    same service, with no word in it that hints at a state change.
+    """
+    out: list[str] = []
+    for raw in suggestions:
+        words = str(raw).strip().split()
+        path = words[0].strip("`'\",") if words else ""
+        if not _PATH_RE.match(path) or ".." in path or "//" in path:
+            continue
+        if _STATE_CHANGING & set(re.split(r"[^a-z]+", path.lower())):
+            continue
+        if path in known or path.rstrip("/") in known or path in out:
+            continue
+        out.append(path)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def propose_paths(client, *, host: str, port: int | None, base_url: str,
+                  evidence: str, known: set[str], limit: int
+                  ) -> tuple[list[str], Finding | None] | None:
+    """Ask the model which further paths on one web service deserve a GET.
+
+    Returns the vetted paths and the model's commentary on the service, or
+    None when the model gave no usable answer.
+    """
+    analysis = client.analyse(
+        PATHS_QUESTION, evidence,
+        context={"service": base_url, "host": host, "port": port,
+                 "already_requested": ", ".join(sorted(known))[:1500]},
+    )
+    if analysis is None:
+        return None
+    paths = safe_paths(analysis.suggested_followups, known, limit)
+    analysis.suggested_followups = paths
+    commentary = None
+    if analysis.summary:
+        commentary = analysis_to_finding(
+            analysis, host=host, port=port, subject=f"web service at {base_url}",
+            deterministic_severity="info", tags=["http", "service-review"])
+    return paths, commentary

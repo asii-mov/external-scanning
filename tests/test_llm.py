@@ -384,10 +384,10 @@ class TestProviderSelection(unittest.TestCase):
 
 
 class TestPolicyDefaults(unittest.TestCase):
-    def test_disabled_by_default(self):
+    def test_on_by_default(self):
         policy = LLMPolicy()
-        self.assertFalse(policy.enabled)
-        self.assertEqual(policy.provider, "none")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.provider, "auto")
 
     def test_sdk_retries_off_so_backoff_lives_in_one_place(self):
         self.assertEqual(LLMPolicy().sdk_retries, 0)

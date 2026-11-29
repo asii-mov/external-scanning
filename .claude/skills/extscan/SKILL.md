@@ -49,6 +49,7 @@ extscan services <run> --json       # read what is open
 extscan probe <run>                 # nuclei + per-service probes
 extscan leads <run> --json          # read the follow-ups
 extscan chase <run> --rounds 2      # resolve them
+extscan investigate <run>           # the built-in model picks further requests, reviews findings
 extscan gaps <run> --json           # what did NOT get checked
 extscan report <run>
 ```
@@ -159,9 +160,13 @@ and say so. Specific cases:
 
 ## Model-assisted analysis
 
-When `llm.enabled` is set, the chase stage asks a model to comment on exposed
-API specs. That commentary arrives as a separate finding sourced to
-`llm-analysis`, pinned to `info`, and flagged for review.
+extscan calls a model itself in every run unless `--no-llm` is passed. The
+`investigate` stage has the model name further paths to request on each web
+service and review each serious finding, and the chase stage has it comment on
+exposed API specs. Its output arrives as separate findings sourced to
+`llm-analysis`, pinned to `info`, and flagged for review. If no model is
+reachable, `extscan gaps` shows a serious gap: tell the user, and do the
+reading yourself.
 
 Treat it exactly as you would treat your own analysis: something to verify
 against the evidence before it reaches a client. Its severity opinion is an
