@@ -262,7 +262,6 @@ class TestPartialScanSalvage(unittest.TestCase):
         sp = self.tmp / "scope.json"
         sp.write_text(json.dumps({
             "engagement": "t", "client": "c",
-            "authorization": {"reference": "T", "authorized_by": "x"},
             "targets": ["203.0.113.0/24"],
         }))
         self.scope = Scope.load(sp)
@@ -331,7 +330,6 @@ class TestChunkingAndCheckpoints(unittest.TestCase):
         sp = self.tmp / "scope.json"
         sp.write_text(json.dumps({
             "engagement": "t", "client": "c",
-            "authorization": {"reference": "T", "authorized_by": "x"},
             "targets": ["203.0.113.0/28"],
         }))
         self.scope = Scope.load(sp)
@@ -418,7 +416,6 @@ class TestDegradationRecords(unittest.TestCase):
         sp = self.tmp / "scope.json"
         sp.write_text(json.dumps({
             "engagement": "t", "client": "c",
-            "authorization": {"reference": "T-1", "authorized_by": "x"},
             "targets": ["203.0.113.0/29"],
         }))
         scope = Scope.load(sp)

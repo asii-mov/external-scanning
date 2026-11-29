@@ -19,7 +19,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def scope_for(targets, **extra) -> Scope:
     data = {
         "engagement": "t", "client": "c",
-        "authorization": {"reference": "T-1", "authorized_by": "x@test"},
         "targets": targets, **extra,
     }
     path = Path(tempfile.mkdtemp()) / "scope.json"

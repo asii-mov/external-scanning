@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+from . import audit
 from .models import Finding, Service, severity_rank
 from .policy import ScreenshotPolicy
 from .scope import Scope, ScopeError
@@ -176,6 +177,7 @@ def _shoot(browser, scope: Scope, policy: ScreenshotPolicy, user_agent: str,
                 scope.assert_url(current, context="screenshot subrequest")
             except ScopeError:
                 blocked.append(current)
+                audit.log("browser.blocked", url=current, page=url)
                 if nav:
                     stub(route, f"Redirect to {current} blocked: outside the engagement scope.")
                 else:
@@ -184,9 +186,13 @@ def _shoot(browser, scope: Scope, policy: ScreenshotPolicy, user_agent: str,
             try:
                 response = route.fetch(url=current if current != target else None,
                                        max_redirects=0, timeout=timeout_ms)
-            except Exception:
+            except Exception as exc:
+                audit.log("browser.request", method=request.method, url=current, page=url,
+                          error=type(exc).__name__)
                 route.abort("failed")
                 return
+            audit.log("browser.request", method=request.method, url=current, page=url,
+                      status=response.status)
             location = response.headers.get("location")
             if not (300 <= response.status < 400 and location):
                 if nav:
@@ -205,6 +211,7 @@ def _shoot(browser, scope: Scope, policy: ScreenshotPolicy, user_agent: str,
                     scope.assert_url(nxt, context="screenshot redirect")
                 except ScopeError:
                     blocked.append(nxt)
+                    audit.log("browser.blocked", url=nxt, page=url)
                     stub(route, f"Redirect to {nxt} blocked: outside the engagement scope.")
                     return
                 # A refresh is a fresh navigation, so it is routed here again.

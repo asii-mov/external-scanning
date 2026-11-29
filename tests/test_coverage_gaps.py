@@ -33,7 +33,6 @@ class _Stage(unittest.TestCase):
         sp = self.tmp / "scope.json"
         sp.write_text(json.dumps({
             "engagement": "t", "client": "c",
-            "authorization": {"reference": "T", "authorized_by": "x"},
             "targets": ["127.0.0.1/32"], "allow_private": True,
         }))
         self.scope = Scope.load(sp)
@@ -463,7 +462,6 @@ class TestNseScriptSelection(unittest.TestCase):
         sp = self.tmp / "scope.json"
         sp.write_text(json.dumps({
             "engagement": "t", "client": "c",
-            "authorization": {"reference": "T", "authorized_by": "x"},
             "targets": ["203.0.113.1/32"],
         }))
         self.scope = Scope.load(sp)

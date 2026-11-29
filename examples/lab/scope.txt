@@ -1,0 +1,9 @@
+# The local lab started by `python -m tests.lab`. Nothing here leaves the machine.
+
+name: extscan local lab
+client: Local workstation (operator-owned)
+
+127.0.0.2
+
+max-hosts: 1
+allow-private: yes

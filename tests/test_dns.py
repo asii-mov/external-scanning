@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from extscan.policy import DnsPolicy
-from extscan.scope import Authorization, Scope, ScopeError
+from extscan.scope import Scope, ScopeError
 from extscan.tools import dns
 
 TYPES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "MX": 15, "AAAA": 28, "OPT": 41,
@@ -285,8 +285,6 @@ class FakeDns:
 
 def lab_scope(*domains: str, allow_private: bool = True) -> Scope:
     return Scope(engagement="dns test", client="self-test",
-                 authorization=Authorization(reference="LOCAL-TEST",
-                                             authorized_by="test harness"),
                  targets=["192.0.2.0/24"], domains=list(domains or [APEX]),
                  allow_private=allow_private)
 

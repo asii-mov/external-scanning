@@ -18,6 +18,7 @@ import os
 import socket
 from dataclasses import dataclass
 
+from extscan import audit
 from extscan.models import Finding, Lead
 from extscan.policy import Policy
 
@@ -201,6 +202,8 @@ def snmp_get(host: str, community: str, oid: str, *, version: int = 2,
              pdu_tag: int = TAG_GET) -> SnmpReply | None:
     """One SNMP GET (or GETNEXT). Returns None on timeout or unparseable reply."""
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    audit.log("snmp.query", host=host, port=port, version=version, community=community,
+              oid=oid, pdu="get" if pdu_tag == TAG_GET else "getnext")
     for _attempt in range(retries + 1):
         request_id = int.from_bytes(os.urandom(3), "big") + 1
         packet = _build_request(community, oid, version, request_id, pdu_tag)

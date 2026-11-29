@@ -2,9 +2,10 @@
 runs/
 out/
 
-# Real engagement scope and policy files carry client names and authorisation
-# references. Only the examples/ templates belong in the repo.
+# Real engagement scope and policy files carry client names and addresses. Only the examples/ templates belong in the repo.
 /scope*.json
+/scope*.txt
+/targets*.txt
 /policy*.json
 
 # Loose tool output dropped in the working directory.

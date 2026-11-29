@@ -48,10 +48,6 @@ class _Harness:
         scope_path.write_text(json.dumps({
             "engagement": "pipeline e2e",
             "client": "self-test",
-            "authorization": {
-                "reference": "LOCAL-TEST",
-                "authorized_by": "test harness (loopback only)",
-            },
             "targets": ["127.0.0.1/32"],
             "allow_private": True,
             "max_hosts": 2,
@@ -268,9 +264,9 @@ class TestReportOutput(PipelineTestCase):
         self.assertTrue((self.store.path / "report.md").exists())
         self.assertTrue((self.store.path / "report.json").exists())
 
-    def test_authorisation_recorded_in_report(self):
-        self.assertIn("LOCAL-TEST", self.report)
-        self.assertIn("test harness (loopback only)", self.report)
+    def test_scope_recorded_in_report(self):
+        self.assertIn("## Scope", self.report)
+        self.assertNotIn("Authoris", self.report)
 
     def test_review_queue_present_and_ordered(self):
         self.assertIn("## Manual review queue", self.report)

@@ -5,14 +5,7 @@
 **Run id:** `20261103-225729-extscan-local-lab`  
 **Tooling:** extscan 0.1.0, profile `quick`
 
-## Authorisation
-
-- **Reference:** LOCAL-LAB
-- **Authorised by:** operator (owns this host)
-- **Testing window:** 2026-01-01T00:00:00Z to 2027-12-31T23:59:59Z
-- **Constraints:** Loopback-only test lab started by `python -m tests.lab`. Nothing here leaves the machine.
-
-### Scope
+## Scope
 
 - `127.0.0.2/32`
 

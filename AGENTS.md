@@ -39,17 +39,18 @@ truth.
 | What | Where |
 |---|---|
 | CLI entry point | `extscan/cli.py` |
-| Stages: discover, probe, chase, report | `extscan/pipeline.py` |
+| Stages: discover, probe, chase, investigate (the AI stage), report | `extscan/pipeline.py` |
 | Per-service probes (one function per service family) | `extscan/probes.py` |
 | Tool adapters (nmap, nuclei, sslscan, SNMP, IIS, subdomains) | `extscan/tools/` |
 | Defaults, profiles, excluded NSE scripts and nuclei tags | `extscan/policy.py` |
-| Scope loading and per-request scope checks | `extscan/scope.py` |
+| Targets from the command line or a file, per-request scope checks | `extscan/scope.py` |
+| Audit log (`audit.jsonl`): every action taken in a run | `extscan/audit.py` |
 | Run directory state (`runs/<run-id>/`) | `extscan/store.py` |
 | Retries, circuit breaker, coverage gaps (`Degradation`) | `extscan/resilience.py` |
 | Report rendering (`report.md`, `report.json`) | `extscan/report.py` |
 | Obsidian vault: the pentest narrative, host and finding notes | `extscan/vault.py` |
 | Web screenshots (optional Playwright), per-request scope guard | `extscan/screenshots.py` |
-| Optional model-assisted analysis | `extscan/llm/` |
+| The AI: model client, prompts, vetting of model-chosen paths | `extscan/llm/` |
 
 ## Tests and test data
 
@@ -58,6 +59,8 @@ truth.
 | Unit and integration tests | `tests/test_*.py` |
 | Failed and missing tools must be gaps, never clean passes | `tests/test_coverage_gaps.py` |
 | Safety properties (no DoS, no credential testing, screenshots in scope) | `tests/test_safety_invariants.py` |
+| AI stage: model-chosen requests, finding review, on by default | `tests/test_investigate.py` |
+| Audit log: invocations, stages, commands, requests, refusals | `tests/test_audit.py` |
 | Vault links, ordering, unredacted evidence, hostile text, screenshot stage | `tests/test_vault.py` |
 | Failure-state fuzzer (opt-in, several minutes) | `tests/fuzz_failures.py` |
 | Minimized fuzzer counterexamples, replayed every fuzz run | `tests/fuzz_corpus.json` |
@@ -70,7 +73,7 @@ truth.
 
 | What | Where |
 |---|---|
-| Scope and policy templates | `examples/` |
+| Scope file and policy templates | `examples/` |
 | Lab scope and policy | `examples/lab/` |
 | Provision a fresh Linux box (cloud, CI) | `scripts/cloud-setup.sh` |
 | Regenerate `tests/fixtures/lab-run` (needs Docker) | `scripts/capture-lab-run.sh` |

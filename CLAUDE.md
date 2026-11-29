@@ -21,12 +21,13 @@ chromium`; without them the browser scope test skips.
 ## Commands
 
 ```bash
-uv run python -m unittest discover -s tests -t .    # ~415 tests, ~10s, no network
+uv run python -m unittest discover -s tests -t .    # ~540 tests, ~35s, no network
 uv run ruff check .
 uv run python -m unittest tests.fuzz_failures -v    # fuzzer, several minutes
 FUZZ_EXAMPLES=1 uv run python -m unittest tests.fuzz_failures   # corpus replay only, ~1 min
 uv run python -m tests.lab                          # lab on 127.0.0.2, Ctrl-C to stop
-uv run extscan run --scope examples/lab/scope.json --policy examples/lab/policy.json
+uv run extscan run examples/lab/scope.txt --policy examples/lab/policy.json
+uv run extscan --dry-run aggressive 203.0.113.10    # print the plan, send nothing
 ```
 
 A full lab scan takes about 8 minutes with nuclei, or 70 seconds with
@@ -45,14 +46,22 @@ A full lab scan takes about 8 minutes with nuclei, or 70 seconds with
 
 ## Rules
 
-- Only scan the lab (`127.0.0.2`) or targets in a scope file the user
-  provides. Never point extscan at anything else, including from a cloud
+- Only scan the lab (`127.0.0.2`) or targets the user gives you (addresses
+  or a scope file). Never point extscan at anything else, including from a cloud
   environment, where the traffic leaves from shared infrastructure.
 - Reduced coverage must never look clean. A failed or missing tool is a
   `Degradation`, and the service stays unmarked so `resume` retries it.
-- No credential testing and no disruptive checks. The excluded nuclei tags
+- Every action goes in the run's `audit.jsonl`. New code that sends anything
+  (a request, a query, a command) calls `audit.log` first; `extscan/audit.py`
+  lists the event names.
+- AI is on in every run unless `--no-llm` or the policy turns it off. A run
+  without it records a `Degradation`. The model only suggests: it names
+  paths, `safe_paths` in `extscan/llm/analyst.py` vets them, and extscan
+  sends a GET. Never let model output choose a host, a method or a severity.
+- No credential testing and no disruptive checks. This holds in every
+  profile, `aggressive` included. The excluded nuclei tags
   and NSE scripts in `extscan/policy.py` are safety properties with tests in
   `tests/test_safety_invariants.py`.
-- Stdlib only at runtime. Dev tools (ruff, pytest, hypothesis) go in the
+- Stdlib only at runtime, apart from the `anthropic` SDK in the `llm` extra. Dev tools (ruff, pytest, hypothesis) go in the
   `dev` dependency group.
 - Open work is in `todo.md` and `docs/ROADMAP.md`.

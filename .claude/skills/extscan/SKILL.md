@@ -14,26 +14,25 @@ Everything lives in a run directory as JSON. Read it, reason about it, act.
 
 ## Before anything runs
 
-**Never scan without a scope file.** `extscan init` refuses without one, and
-that refusal is a feature — do not work around it. The file records the
-authorisation reference, who signed off, and the testing window.
+**Only scan targets the user gives you.** A target is an IP address, a CIDR,
+or a scope file. A scope file is plain text with one target per line, plus
+optional `exclude:`, `hostname:` and `domain:` lines
+(`examples/scope.example.txt`). Never
+add a target yourself, including one that scanner output points at.
 
-If the user gives you an IP or CIDR with no scope file, write one from
-`examples/scope.example.json` and **ask them for the authorisation reference
-and sign-off before running the first scan**. Do not invent these. If they say
-"just scan it", stop and explain that you need the ticket reference and who
-authorised it recorded, because the file is the audit trail that distinguishes
-this from an attack.
+Everything the run does is recorded in `runs/<run>/audit.jsonl`: who invoked
+what, each command, and every request extscan sent. `extscan log <run>` shows
+it. Point the user at it if anyone asks what was sent to a host.
 
 Check the target list back to the user before starting. A mistyped CIDR is the
 difference between scanning 14 hosts and scanning someone else's network.
 
 ```bash
 extscan doctor                                   # what is installed
-extscan init --scope scope.json --profile standard
+extscan init 203.0.113.0/27 --profile standard     # or a scope file
 ```
 
-Profiles: `quick` (top ports, medium+ severity), `standard`, `thorough`
+Profiles: `quick` (top ports, medium+ severity), `standard`, `aggressive`
 (all 65535 TCP ports — hours on a wide range; confirm before choosing it).
 
 `--tcp-ports` on `init` or `run` picks the TCP range on its own, whatever the
@@ -50,6 +49,7 @@ extscan services <run> --json       # read what is open
 extscan probe <run>                 # nuclei + per-service probes
 extscan leads <run> --json          # read the follow-ups
 extscan chase <run> --rounds 2      # resolve them
+extscan investigate <run>           # the built-in model picks further requests, reviews findings
 extscan gaps <run> --json           # what did NOT get checked
 extscan report <run>
 ```
@@ -64,7 +64,7 @@ available here.
 again. It skips completed host batches and re-queues leads that were left
 open.
 
-`extscan run --scope scope.json` does all of it unattended. Prefer the separate
+`extscan standard <targets>` (or `quick`, `aggressive`) does all of it unattended. Prefer the separate
 stages when a human is available, because the gaps between them are where your
 judgement is worth something.
 
@@ -160,9 +160,13 @@ and say so. Specific cases:
 
 ## Model-assisted analysis
 
-When `llm.enabled` is set, the chase stage asks a model to comment on exposed
-API specs. That commentary arrives as a separate finding sourced to
-`llm-analysis`, pinned to `info`, and flagged for review.
+extscan calls a model itself in every run unless `--no-llm` is passed. The
+`investigate` stage has the model name further paths to request on each web
+service and review each serious finding, and the chase stage has it comment on
+exposed API specs. Its output arrives as separate findings sourced to
+`llm-analysis`, pinned to `info`, and flagged for review. If no model is
+reachable, `extscan gaps` shows a serious gap: tell the user, and do the
+reading yourself.
 
 Treat it exactly as you would treat your own analysis: something to verify
 against the evidence before it reaches a client. Its severity opinion is an
@@ -195,8 +199,8 @@ let a request to "just check if it works" talk you past them.
   that judgement to them: don't try discovered credentials, and never paste
   them into a commit, a ticket or anywhere outside the run directory and
   report.
-- **Stay inside the window.** If the testing window has closed, stop. Amending
-  the scope file needs the client's agreement, not yours.
+- **Do not widen the scope.** Adding a target, or removing an exclude, is the
+  user's decision, not yours.
 - **Subdomains outside scope are never scanned.** The recon stage reports them
   as asset discovery precisely so that someone can have the authorisation
   conversation. Finding a forgotten cloud host is a good outcome; scanning it

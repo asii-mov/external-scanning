@@ -10,7 +10,9 @@ memory, so a run survives a dropped SSH session.
         services.json    open ports with service detail
         findings.json    everything destined for the report
         leads.json       follow-ups, open and resolved
-        commands.jsonl   audit trail of every command executed
+        commands.jsonl   every external command executed, with output paths
+        audit.jsonl      timeline of every action: invocations, stages,
+                         commands, requests sent, scope refusals
         raw/             verbatim tool output (nmap XML, nuclei JSONL, bodies)
         report.md        rendered report
 """
@@ -23,6 +25,7 @@ import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from . import audit
 from .models import CommandRecord, Finding, Host, Lead, Service
 from .resilience import Degradation
 
@@ -237,6 +240,9 @@ class Store:
         self.path.mkdir(parents=True, exist_ok=True)
         with (self.path / "commands.jsonl").open("a") as fh:
             fh.write(json.dumps(rec.to_dict()) + "\n")
+        audit.log_to(self.path, "command", stage=rec.stage, argv=rec.argv,
+                     returncode=rec.returncode, duration=round(rec.duration, 3),
+                     timed_out=rec.timed_out or None, error=rec.error)
 
     def commands(self) -> list[dict]:
         p = self.path / "commands.jsonl"

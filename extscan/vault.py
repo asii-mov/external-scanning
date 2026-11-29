@@ -425,7 +425,6 @@ class _Vault:
     def summary_note(self) -> str:
         st = self.triaged.stats
         sev = st["findings_by_severity"]
-        a = self.scope.authorization
         out: list[str] = [_frontmatter({
             "generator": "extscan", "type": "summary", "run_id": self.run_id,
             "engagement": self.scope.engagement, "client": self.scope.client,
@@ -440,8 +439,8 @@ class _Vault:
 
         counts = ", ".join(f"{sev[s]} {SEV_LABEL[s].lower()}" for s in SEV_ORDER if sev.get(s))
         w("> [!abstract] In short")
-        w(f"> We tested {_plural(len(self.scope.targets), 'range')} for "
-          f"{_text(self.scope.client or 'the client')} and found "
+        client = f" for {_text(self.scope.client)}" if self.scope.client else ""
+        w(f"> We tested {_plural(len(self.scope.targets), 'range')}{client} and found "
           f"{_plural(st['services_total'], 'open service')} on "
           f"{_plural(len(self._all_hosts()), 'host')}. That produced "
           f"{_plural(st['findings_total'], 'finding')}"
@@ -479,26 +478,18 @@ class _Vault:
             w(f"## {n}. {title}")
             w("")
 
-        section("Scope and authorisation")
-        window = ""
-        if a.window_start or a.window_end:
-            window = (f" The agreed testing window ran from {_text(a.window_start or 'open')} "
-                      f"to {_text(a.window_end or 'open')}.")
-        w(f"{_text(a.authorized_by)} authorised this assessment under reference "
-          f"{_code(a.reference)}.{window} The agreed scope was:")
+        section("Scope")
+        w("The scan covered:")
         w("")
         for t in self.scope.targets:
             w(f"- {_code(t)}")
         if self.scope.exclude:
             w("")
-            w("We agreed to leave these alone, and did:")
+            w("These were excluded, and left alone:")
             w("")
             for t in self.scope.exclude:
                 w(f"- {_code(t)}")
         w("")
-        if a.notes:
-            w(f"Constraints: {_text(a.notes)}")
-            w("")
         w("All testing was read-only. We tried no passwords beyond a short list of "
           "default SNMP community strings, changed no data, and exploited nothing. Every request was checked against the scope before it "
           "was sent, including redirects.")
@@ -977,7 +968,9 @@ class _Vault:
             w("_No commands recorded._")
             return "\n".join(out)
         w(f"{_plural(len(self.commands), 'command')} ran. Exit codes, timings and output "
-          "paths are in `commands.jsonl` in the run directory.")
+          "paths are in `commands.jsonl` in the run directory. `audit.jsonl` beside "
+          "it is the full timeline, including every request extscan sent itself "
+          "and every target the scope check refused (`extscan log <run>`).")
         w("")
         lines = []
         for c in self.commands:

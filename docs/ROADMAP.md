@@ -108,7 +108,7 @@ not inline), session acquisition per application, and nuclei's auth support.
 **Catch:** this changes the project's risk profile substantially. Every safety
 property that currently holds because we never authenticate would need
 re-examining, and a bug could lock out a client's user or modify data. Treat
-as a separate mode with its own authorisation field in the scope file.
+as a separate mode that has to be switched on explicitly.
 
 ### 9. Rate-limit and WAF detection
 **Why:** a WAF silently dropping requests makes every other result unreliable,
@@ -152,9 +152,8 @@ not quickly.
 alert on what changed, track remediation over time.
 **How:** builds directly on run diffing (item 5) plus scheduling and a
 notification sink.
-**Catch:** authorisation windows. The scope file's testing window is currently
-enforced per run; continuous operation needs a standing authorisation model
-and a hard stop when it lapses.
+**Catch:** a schedule keeps scanning after the reason for it has gone.
+Continuous operation needs an end date and a hard stop when it passes.
 
 ### 13. Findings database across engagements
 **Why:** enables "this client's TLS posture over four quarters", per-client
@@ -194,6 +193,6 @@ need. Only worth it if scan duration is actually your bottleneck.
 - **Active subdomain brute-forcing by default.** Heavy DNS traffic for names
   that passive sources mostly already have. The policy flag exists; the
   default stays off.
-- **Scanning anything the scope file does not authorise**, however
+- **Scanning anything outside the targets the operator gave**, however
   interesting it looks. This is the one item on the list that is not a
   trade-off.

@@ -42,7 +42,7 @@ The notes below are kept as the spec it was built to.
     Follow no redirects off scope.
   - Keep images out of `report.json`.
 - [x] **Narrative ordering.** Build the story from stage timestamps in
-      `run.json` and `commands.jsonl`: scope and authorisation, discovery
+      `run.json` and `commands.jsonl`: scope, discovery
       (what was open), each service family in turn, follow-ups (chase), then
       what was not covered.
 - [x] **Proof blocks.** Each finding in the narrative carries a fenced proof

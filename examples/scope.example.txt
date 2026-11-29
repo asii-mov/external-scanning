@@ -1,0 +1,30 @@
+# extscan scope file.
+#
+# A bare line is a target: an IP address or a CIDR. Everything else is a
+# `key: value` setting. `#` starts a comment. Only targets are required.
+#
+#   extscan standard examples/scope.example.txt
+
+name: ACME external perimeter review
+client: ACME Corporation
+
+203.0.113.0/27
+198.51.100.14
+
+# Never touch these, even though they sit inside a target range.
+exclude: 203.0.113.5
+
+# Host names extscan may send requests to. Their addresses must be targets.
+hostname: www.acme.example
+hostname: api.acme.example
+
+# Domains to enumerate subdomains of and check in DNS. A name found this way
+# is scanned only if its address is a target. Any other name is reported and
+# never contacted.
+domain: acme.example
+
+# Refuse to start if the targets expand to more hosts than this (default 1024).
+max-hosts: 256
+
+# Internal and loopback addresses are refused unless this says yes.
+allow-private: no

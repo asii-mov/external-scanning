@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from extscan import audit
 from extscan.models import Finding
 from extscan.policy import DnsPolicy
 from extscan.resilience import Degradation
@@ -534,6 +535,7 @@ class _Client:
         except ValueError as exc:
             return _Answer("error", detail=f"{name!r} cannot be encoded: {exc}")
         timeout = self.policy.timeout_sec
+        audit.log("dns.query", server=where, name=name, type=rtype, lane=lane)
         try:
             if rtype == "AXFR":
                 return _axfr(server, packet, qid, timeout, self.policy.max_axfr_records)

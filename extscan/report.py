@@ -64,29 +64,20 @@ def render_markdown(scope: Scope, triaged: TriageResult, hosts: list[Host],
 
     w(f"# External attack surface assessment: {scope.engagement}")
     w("")
-    w(f"**Client:** {scope.client or 'n/a'}  ")
+    if scope.client:
+        w(f"**Client:** {scope.client}  ")
     w(f"**Report generated:** {_ts()}  ")
     w(f"**Run id:** `{meta.get('run_id', 'n/a')}`  ")
     w(f"**Tooling:** extscan {meta.get('extscan_version', '')}, profile "
       f"`{meta.get('profile', 'standard')}`")
     w("")
-    w("## Authorisation")
-    w("")
-    a = scope.authorization
-    w(f"- **Reference:** {a.reference}")
-    w(f"- **Authorised by:** {a.authorized_by}")
-    if a.window_start or a.window_end:
-        w(f"- **Testing window:** {a.window_start or 'open'} to {a.window_end or 'open'}")
-    if a.notes:
-        w(f"- **Constraints:** {a.notes}")
-    w("")
-    w("### Scope")
+    w("## Scope")
     w("")
     for t in scope.targets:
         w(f"- `{t}`")
     if scope.exclude:
         w("")
-        w("Excluded by agreement:")
+        w("Excluded:")
         for t in scope.exclude:
             w(f"- `{t}`")
     w("")
@@ -304,7 +295,9 @@ def render_markdown(scope: Scope, triaged: TriageResult, hosts: list[Host],
         w("### Command log")
         w("")
         w(f"{len(commands)} command(s) were executed. Full argv, exit codes and "
-          "timings are in `commands.jsonl` in the run directory.")
+          "timings are in `commands.jsonl` in the run directory. `audit.jsonl` "
+          "beside it is the full timeline: every request extscan sent itself "
+          "(HTTP, TLS, SNMP, DNS), scope refusals, and who ran each stage.")
         w("")
         w("```text")
         for c in commands[:60]:

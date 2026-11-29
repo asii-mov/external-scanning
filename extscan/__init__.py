@@ -1,3 +1,3 @@
-"""extscan - orchestrated external attack-surface scanning for authorised audits."""
+"""extscan - external attack-surface scanning: discovery, per-service checks, a report."""
 
 __version__ = "0.2.0"

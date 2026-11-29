@@ -180,14 +180,19 @@ class DnsPolicy:
 class LLMPolicy:
     """Model-assisted analysis settings.
 
-    Disabled by default, deliberately. A scanner should not start sending a
-    client's response bodies to a third-party API because a config file was
-    copied from somewhere -- turning this on is a decision with contractual
-    implications, so it has to be made explicitly.
+    On by default: the model reading the results and choosing what to look
+    at next is the point of the tool. `--no-llm`, or `enabled: false` in a
+    policy file, turns it off, and the report then says the AI steps did not
+    run. `provider: auto` uses the Claude API when ANTHROPIC_API_KEY is set
+    and Bedrock when an AWS region and credentials are.
+
+    Evidence is redacted before it is sent (see llm/base.py). What is sent
+    is still the target's response text, so turn this off where the
+    engagement does not allow a third-party API to see it.
     """
 
-    enabled: bool = False
-    provider: str = "none"
+    enabled: bool = True
+    provider: str = "auto"
     model: str = ""
     effort: str = "medium"
     max_tokens: int = 1500
@@ -208,6 +213,19 @@ class LLMPolicy:
 
     analyse_openapi: bool = True
     analyse_findings_above: str = "medium"
+
+    # The investigate stage. The model names further paths to request on a
+    # web service extscan already found; extscan vets each one and sends a GET.
+    propose_paths: bool = True
+    max_paths_per_service: int = 8
+    max_services: int = 25
+    max_finding_reviews: int = 20
+
+
+# `aggressive` means wider and deeper (every TCP port, more follow-up), never
+# disruptive: the excluded NSE scripts and nuclei tags apply to all profiles.
+PROFILES = ("quick", "standard", "aggressive")
+PROFILE_ALIASES = {"thorough": "aggressive"}  # the profile's old name
 
 
 @dataclass
@@ -230,6 +248,7 @@ class Policy:
 
     @classmethod
     def for_profile(cls, name: str) -> Policy:
+        name = PROFILE_ALIASES.get(name, name)
         p = cls(profile=name)
         if name == "quick":
             p.nmap.tcp_ports = TCP_QUICK
@@ -239,7 +258,7 @@ class Policy:
             p.nuclei.severities = ["medium", "high", "critical"]
             p.nuclei.rate_limit = 30
             p.max_lead_depth = 2
-        elif name == "thorough":
+        elif name == "aggressive":
             p.nmap.tcp_ports = "1-65535"
             p.nmap.version_intensity = 9
             p.nmap.host_timeout = "90m"
@@ -248,7 +267,7 @@ class Policy:
             p.nuclei.timeout_sec = 10800
             p.max_lead_depth = 4
         elif name != "standard":
-            raise ValueError(f"unknown profile {name!r} (quick|standard|thorough)")
+            raise ValueError(f"unknown profile {name!r} ({'|'.join(PROFILES)})")
         return p
 
     @classmethod

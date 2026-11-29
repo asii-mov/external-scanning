@@ -11,12 +11,12 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import __version__, vault
+from . import __version__, audit, vault
 from . import chase as chase_mod
 from . import probes as probes_mod
 from . import report as report_mod
 from . import screenshots as shots_mod
-from .models import Finding, Lead
+from .models import Finding, Lead, severity_rank
 from .policy import Policy
 from .probes import ProbeContext
 from .resilience import (
@@ -36,10 +36,20 @@ from .triage import triage
 
 
 def init_run(runs_dir: str, scope: Scope, policy: Policy,
-             run_id: str | None = None) -> Store:
+             run_id: str | None = None, argv: list[str] | None = None) -> Store:
     """Create a run directory and record what we are about to do, and why."""
-    scope.assert_window()
     store = Store.create(runs_dir, scope.engagement, run_id=run_id)
+    if not scope.source_path:
+        # Targets came from the command line. Later stages re-read the scope
+        # from disk, so give them a file -- one the operator can edit mid-run.
+        scope.save(store.path / "scope.txt")
+    if argv is not None:
+        audit.invocation(store.path, argv, __version__)
+    audit.log_to(store.path, "run.create", run_id=store.run_id, profile=policy.profile,
+                 targets=scope.targets, exclude=scope.exclude, domains=scope.domains,
+                 allow_hostnames=scope.allow_hostnames, hosts=scope.host_count(),
+                 scope_file=scope.source_path, tcp_ports=policy.nmap.tcp_ports,
+                 udp_ports=policy.nmap.udp_ports if policy.nmap.do_udp else None)
     store.write_meta({
         "run_id": store.run_id,
         "extscan_version": __version__,
@@ -172,10 +182,10 @@ def _run_nmap_pass(store: Store, scope: Scope, policy: Policy, runner: Runner,
     return totals
 
 
+@audit.stage("discover")
 def discover(store: Store, scope: Scope, policy: Policy, runner: Runner,
              tcp: bool = True, udp: bool | None = None,
              resume: bool = False) -> dict:
-    scope.assert_window()
     do_udp = policy.nmap.do_udp if udp is None else udp
     udp_blocked = do_udp and nmap.udp_requires_root()
     summary: dict = {"tcp": None, "udp": None}
@@ -232,6 +242,7 @@ def _check_host_names(store: Store, scope: Scope, policy: Policy, runner: Runner
     store.replace_findings(kept + ([note] if note else []))
 
 
+@audit.stage("recon")
 def recon(store: Store, scope: Scope, policy: Policy, runner: Runner) -> dict:
     """Enumerate subdomains of the scope's domains, split them by scope, then
     audit each domain's DNS (zone transfer, NSEC walk, dangling records).
@@ -239,9 +250,8 @@ def recon(store: Store, scope: Scope, policy: Policy, runner: Runner) -> dict:
     Runs before discovery when used, because in-scope names it finds add hosts
     worth scanning. Out-of-scope names are reported and never touched.
     """
-    scope.assert_window()
     if not scope.domains:
-        print("  no `domains` in the scope file; nothing to enumerate")
+        print("  no `domain:` lines in the scope file; nothing to enumerate")
         print("  (add e.g. \"domains\": [\"example.com\"] to enable this stage)")
         return {"domains": 0}
 
@@ -316,10 +326,10 @@ def _record_dns(store: Store, stage: str, result: dns.CheckResult) -> int:
     return len(result.findings)
 
 
+@audit.stage("probe")
 def probe(store: Store, scope: Scope, policy: Policy, runner: Runner,
           only: list[str] | None = None, force: bool = False,
           skip_nuclei: bool = False) -> dict:
-    scope.assert_window()
     services = store.services()
     if not services:
         print("  no services recorded; run discover first")
@@ -418,6 +428,7 @@ def _run_one_probe(ctx: ProbeContext, p: probes_mod.Probe, svc):
     return p.run(ctx, svc)
 
 
+@audit.stage("chase")
 def chase_leads(store: Store, scope: Scope, policy: Policy, runner: Runner,
                 lead_ids: list[str] | None = None, kinds: list[str] | None = None,
                 rounds: int = 2, llm=None) -> dict:
@@ -429,7 +440,6 @@ def chase_leads(store: Store, scope: Scope, policy: Policy, runner: Runner,
     runs and then abandoned with its error recorded -- which stops a single
     unreachable host from blocking the stage on every resume.
     """
-    scope.assert_window()
     ctx = ProbeContext(scope=scope, policy=policy, runner=runner, llm=llm)
     total_f = total_l = handled = 0
     abandoned = 0
@@ -529,6 +539,7 @@ SHOTS_UNAVAILABLE = "screenshot browser unavailable"
 SHOTS_FAILED = "screenshots failed for some web services"
 
 
+@audit.stage("screenshot")
 def screenshot(store: Store, scope: Scope, policy: Policy, force: bool = False,
                shooter_factory=None, dry_run: bool = False) -> dict:
     """Capture each web service's root page, plus pages behind findings.
@@ -536,7 +547,6 @@ def screenshot(store: Store, scope: Scope, policy: Policy, force: bool = False,
     `shooter_factory` is a context manager yielding a Shooter; tests pass a
     fake. A missing browser is a coverage gap, never a failure.
     """
-    scope.assert_window()
     sp = policy.screenshots
     if not sp.enabled:
         print("  screenshots disabled by policy")
@@ -600,6 +610,7 @@ def screenshot(store: Store, scope: Scope, policy: Policy, force: bool = False,
     return {"captured": captured, "failed": len(merged) - captured}
 
 
+@audit.stage("report")
 def make_report(store: Store, scope: Scope, runner: Runner | None = None) -> dict:
     findings = store.findings()
     leads = store.leads()
@@ -626,6 +637,129 @@ def make_report(store: Store, scope: Scope, runner: Runner | None = None) -> dic
             "review_items": len(triaged.review_queue)}
 
 
+AI_ORIGIN = "llm-analysis"
+
+
+def _service_evidence(svc, findings: list[Finding]) -> str:
+    """What the checks found on one service, as text for the model."""
+    lines = [f"{svc.base_url()}  ({' '.join(x for x in (svc.name, svc.product, svc.version) if x)})"]
+    order = sorted(findings, key=lambda f: -severity_rank(f.severity))
+    for f in order[:40]:
+        lines.append(f"\n[{f.severity}] {f.title}  (source: {f.source})")
+        if f.evidence:
+            lines.append(f.evidence[:600])
+    return "\n".join(lines)
+
+
+@audit.stage("investigate")
+def investigate(store: Store, scope: Scope, policy: Policy, runner: Runner,
+                llm=None) -> dict:
+    """The AI stage: the model reads the results and directs further work.
+
+    For each web service the model reads what the checks found and names
+    further paths worth requesting. extscan vets each path, sends one GET,
+    and records what came back. The model then reviews the most serious
+    findings and says what each one means. Everything it writes is a
+    separate `llm-analysis` finding, flagged for review.
+
+    A service or finding the model did not get to is a coverage gap, and is
+    left unmarked so the next `investigate` retries it.
+    """
+    from .llm.analyst import LLM_SOURCE, analyse_finding, propose_paths
+
+    cfg = policy.llm
+    if runner.dry_run:
+        print("→ investigate: skipped in a dry run (nothing is sent to a model)")
+        return {"skipped": "dry run"}
+    if llm is None:
+        print("→ investigate: no model, so no AI review of the results")
+        return {"skipped": "no model"}
+
+    print(f"→ investigate: {llm.provider.name} / {getattr(llm.provider, 'model', '?')}")
+    ctx = ProbeContext(scope=scope, policy=policy, runner=runner, llm=llm)
+    findings = store.findings()
+    missed_services: list[str] = []
+    proposed = fetched = commentary = 0
+
+    web = [s for s in store.services() if s.is_http][:cfg.max_services]
+    if cfg.propose_paths:
+        known = {"/", *policy.http.paths}
+        for svc in web:
+            key = f"paths:{svc.id}"
+            if store.is_done("investigate", key):
+                continue
+            if not llm.healthy:
+                missed_services.append(svc.host)
+                continue
+            mine = [f for f in findings
+                    if f.host == svc.host and f.port == svc.port and f.source != LLM_SOURCE]
+            answer = propose_paths(
+                llm, host=svc.host, port=svc.port, base_url=svc.base_url(),
+                evidence=_service_evidence(svc, mine), known=known,
+                limit=cfg.max_paths_per_service)
+            if answer is None:
+                missed_services.append(svc.host)
+                print(f"  [{svc.host}:{svc.port}] no answer from the model")
+                continue
+            paths, note = answer
+            if note is not None:
+                commentary += store.add_findings([note])
+            base = svc.base_url().rstrip("/")
+            leads = [Lead(kind="web_paths", host=svc.host, port=svc.port, url=base + path,
+                          reason=f"The model asked to see {path} after reading what "
+                                 "the checks found on this service.",
+                          origin=AI_ORIGIN, depth=1) for path in paths]
+            proposed += store.add_leads(leads, max_total=policy.max_leads_per_run)
+            store.checkpoint("investigate", key)
+            print(f"  [{svc.host}:{svc.port}] model asked for {len(paths)} path(s)"
+                  + (f": {', '.join(paths)}" if paths else ""))
+
+        for lead in [ld for ld in store.leads("open") if ld.origin == AI_ORIGIN]:
+            result = chase_mod.chase(ctx, lead)
+            failed = result.note.startswith(("handler error", "scope refusal", "no response"))
+            store.update_lead(lead.id, status="failed" if failed else "done",
+                              note=result.note[:500], attempts=lead.attempts + 1)
+            fetched += store.add_findings(result.findings)
+            print(f"  [ai] GET {lead.url} -> {result.note[:100]}")
+
+    threshold = severity_rank(cfg.analyse_findings_above)
+    serious = sorted(
+        (f for f in store.findings()
+         if f.source != LLM_SOURCE and severity_rank(f.severity) > threshold
+         and not store.is_done("investigate", f"finding:{f.id}")),
+        key=lambda f: -severity_rank(f.severity))
+    unreviewed = max(0, len(serious) - cfg.max_finding_reviews)
+    for f in serious[:cfg.max_finding_reviews]:
+        note = analyse_finding(llm, f) if llm.healthy else None
+        if note is None:
+            unreviewed += 1
+            continue
+        commentary += store.add_findings([note])
+        store.checkpoint("investigate", f"finding:{f.id}")
+        print(f"  [ai] reviewed: {f.title[:90]}")
+
+    store.remove_degradations(lambda d: d.stage == "investigate")
+    if missed_services or unreviewed:
+        store.add_degradation(Degradation(
+            stage="investigate", component=f"llm:{llm.provider.name}",
+            reason=(llm.stats.last_error or "the model did not answer every request, "
+                    "or the review limit was reached")[:200],
+            impact=f"The AI did not review {len(missed_services)} web service(s) and "
+                   f"{unreviewed} serious finding(s). Those carry tool evidence only, "
+                   "and no model chose follow-up requests for those services.",
+            hosts=sorted(set(missed_services)),
+            remedy="Run `extscan investigate <run>` again. It retries what was missed. "
+                   "Raise llm.max_finding_reviews to review more findings.",
+        ))
+        print(f"  ! AI review incomplete: {len(missed_services)} service(s), "
+              f"{unreviewed} finding(s) not reviewed")
+    store.mark_stage("investigate", paths_requested=proposed, findings=fetched,
+                     commentary=commentary, services_missed=len(missed_services),
+                     findings_unreviewed=unreviewed, model=llm.stats.to_dict())
+    return {"paths_requested": proposed, "findings": fetched, "commentary": commentary,
+            "services_missed": len(missed_services), "findings_unreviewed": unreviewed}
+
+
 def run_all(store: Store, scope: Scope, policy: Policy, runner: Runner,
             rounds: int = 2, llm=None) -> dict:
     out = {"doctor": doctor()}
@@ -634,6 +768,7 @@ def run_all(store: Store, scope: Scope, policy: Policy, runner: Runner,
     out["discover"] = discover(store, scope, policy, runner)
     out["probe"] = probe(store, scope, policy, runner)
     out["chase"] = chase_leads(store, scope, policy, runner, rounds=rounds, llm=llm)
+    out["investigate"] = investigate(store, scope, policy, runner, llm=llm)
     out["screenshot"] = screenshot(store, scope, policy, dry_run=runner.dry_run)
     out["report"] = make_report(store, scope, runner)
     return out
