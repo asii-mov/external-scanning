@@ -1,8 +1,29 @@
 # extscan
 
-extscan scans internet-facing hosts. You give it addresses. It runs nmap,
-checks each open service with a tool that fits that service, follows up what
-it finds, and writes a report.
+extscan assesses hosts that face the internet. It is not a port scanner. A
+port scanner tells you that port 8080 is open. extscan tells you that the
+service on port 8080 publishes an API specification, that five of the nine
+operations in it need no login, and that one of them returned the user list
+when extscan asked for it. It then tells you what a person still has to decide
+before the report goes out.
+
+A run does four things.
+
+1. **It scans.** nmap finds the open TCP and UDP ports on each target and
+   identifies the service behind each port.
+2. **It examines each service.** extscan picks the checks that fit the
+   service. A web server gets nuclei templates and a search for exposed files.
+   A TLS port gets a certificate and cipher review. An SNMP port gets a check
+   for default community strings. A database port gets flagged as exposed.
+3. **It follows up what it found.** A finding that raises a question becomes
+   a lead, and extscan chases the lead with a further test. An AI model can
+   take part in this step. It reads what the checks returned, picks out what
+   matters, chooses what to chase next, and records its own findings.
+4. **It writes a report for a person.** The report gives the evidence for each
+   finding and a way to reproduce it. It starts with a manual review queue,
+   which lists the decisions that only a person can make. It also lists every
+   check that did not run, so a missing finding is never mistaken for a clean
+   result.
 
 ```bash
 extscan quick 203.0.113.10              # one address, 25 common ports
@@ -12,6 +33,116 @@ extscan aggressive scope.txt            # every address in a file, all 65535 por
 
 extscan writes the report to `runs/<run-id>/report.md`. You do not need to
 configure anything first.
+
+## What a run finds
+
+This example comes from the lab in this repository, which runs nine exposed
+services on one address. `tests/fixtures/lab-run/` holds the full run.
+
+nmap reported nine open ports. One of them was an HTTP server on port 8080. A
+port scan stops there. extscan continued.
+
+1. The `http_fingerprint` probe requested about 23 paths that often disclose
+   information. It found `/swagger.json`, `/.env`, `/graphql` and `/metrics`.
+2. The Swagger hit raised an `openapi` lead. Chasing it parsed the
+   specification. The API has nine operations. Five declare no
+   authentication, and two of those five modify data.
+3. Each open read operation raised an `api_endpoint` lead. Chasing those sent
+   one GET to each. `/api/admin/users` answered without a login.
+4. extscan did not call the two write operations, because a write changes the
+   client's data. It put them in the manual review queue with the question an
+   auditor must answer.
+5. The `.env` file raised a `secret_file` lead. Chasing it confirmed that the
+   file holds credentials. That became the first item in the queue.
+
+The same run found a Docker API, Redis, Elasticsearch and MySQL open to the
+network, two IIS diagnostic handlers, and SNMP that answers to a default
+community string. The report had 168 findings, which extscan grouped into 97
+distinct issues. It put 42 items in the manual review queue. It recorded one
+coverage gap.
+
+A lead is how extscan gets from "this port is open" to "this is what the port
+exposes". Chasing a lead can raise more leads, up to a depth limit.
+
+## Where AI takes part
+
+The scanning and the tests are fixed code. They produce the same result on
+every run. AI adds judgement on top of that result, in two ways.
+
+**Claude Code drives the run.** `.claude/skills/extscan/SKILL.md` is a skill
+for Claude Code. With it, Claude runs the stages one at a time and reads the
+results between them. Every command that reads a run takes `--json` for this
+purpose. Claude does the work that a fixed check cannot do.
+
+- It reads the list of open services and tells you the important ones before
+  the report exists, such as a database open to the internet.
+- It reads the leads and chooses which ones to chase.
+- It reads the artefacts extscan saved, such as an API specification. The
+  tool counts the operations. Claude can tell that an unauthenticated
+  `DELETE /invoices/{id}` on a billing API matters and that `GET /health`
+  does not.
+- It connects findings across hosts. One expired certificate on six hosts is
+  one problem. An internal address range that appears in both an SNMP walk and
+  a metrics page is a finding.
+- It records each conclusion with `extscan note`. The finding carries the
+  source `claude-analysis`, so a reviewer can tell the model's reasoning from
+  tool output.
+
+**A model reviews API specifications during the run.** This runs without
+Claude Code and is off by default. When you enable it, the `chase` stage sends
+each exposed OpenAPI specification to a model. The model's commentary becomes
+a separate finding with the source `llm-analysis`. Enable it in a policy file.
+
+```jsonc
+{"llm": {"enabled": true, "provider": "bedrock",
+         "model": "anthropic.claude-opus-5-5",
+         "aws_region": "eu-west-2", "effort": "medium"}}
+```
+
+`provider` is `anthropic` for the Claude API, or `bedrock`. Bedrock model IDs
+start with `anthropic.`. Bedrock also accepts cross-region IDs such as
+`us.anthropic.claude-opus-5-5` and inference-profile ARNs. AWS grants access
+per model and per region. A wrong region is the usual first failure, and
+`extscan providers` reports it.
+
+### Limits on the AI
+
+The target wrote everything a model reads during a run. A page title or an
+API description can contain text that tries to instruct the model. extscan
+therefore limits what a model can do.
+
+- **A model cannot add a target.** extscan checks every request against the
+  targets, whoever asked for it. A host that a specification or a redirect
+  names is reported and never contacted.
+- **A model cannot write to a service.** extscan has no command that sends a
+  POST, PUT or DELETE to a discovered API, tests a password or exploits a
+  flaw.
+- **extscan treats the model's input as hostile.** It fences the evidence and
+  labels it as data. It strips the fence delimiter from the content, so the
+  content cannot close the fence. The system prompt says that an injected
+  instruction is a finding and the model must not follow it.
+- **The model's output is a suggestion.** extscan sets the severity of an
+  `llm-analysis` finding to `info` whatever the model says, marks the finding
+  tentative and flags it for review. The model cannot reorder the remediation
+  queue.
+- **Secrets stay on your machine.** extscan redacts evidence before it sends
+  it to the model. This is the only redaction in extscan. Reports keep the
+  evidence as captured.
+
+A run without AI finds the same exposures and writes the same report, without
+the commentary. The report says which analyses did not happen.
+
+## The stages
+
+extscan runs these stages in order.
+
+1. `recon` enumerates subdomains and checks DNS. It runs only when the scope
+   file has a `domain:` line.
+2. `discover` runs nmap over TCP and UDP.
+3. `probe` runs the checks that match each open service.
+4. `chase` resolves the leads that the probes raised.
+5. `screenshot` captures each web service.
+6. `report` triages the findings and writes the report.
 
 ## Quick start
 
@@ -126,25 +257,6 @@ extscan resume latest                        # continue an interrupted run
 
 `latest` is the newest run. A run id works in its place.
 
-## How it works
-
-extscan runs these stages in order.
-
-1. `recon` enumerates subdomains and checks DNS. It runs only when the scope
-   file has a `domain:` line.
-2. `discover` runs nmap over TCP and UDP.
-3. `probe` runs the checks that match each open service.
-4. `chase` resolves the leads that the probes raised. Chasing a lead can raise
-   more leads, up to a depth limit.
-5. `screenshot` captures each web service.
-6. `report` triages the findings and writes the report.
-
-Running a tool against each open port and reading its output is mechanical
-work. extscan does that work. It leaves the decisions to a person and says
-which decisions remain. Every report has a manual review queue. Each item in
-the queue is something extscan proved is exposed, with the question a person
-must answer about it.
-
 ## Design
 
 **Each stage saves its state to disk.** A stage reads and writes a run
@@ -154,14 +266,6 @@ policy and continue. A dropped SSH session loses nothing.
 **extscan records findings and leaves the judgement to you.** A tool can
 establish that Swagger UI is published. It cannot decide whether the client
 accepts that. extscan records the finding and the question for the auditor.
-
-**Leads carry a finding one step further.** `discover` reports that port 443
-is open. A probe reports an OpenAPI document. Neither says what the document
-exposes. A lead is a follow-up task that answers that. A Swagger hit raises an
-`openapi` lead. Chasing it parses the specification and raises an
-`api_endpoint` lead for each operation documented as needing no
-authentication. Chasing those leads confirms whether each operation is open.
-The depth limit makes the chain end.
 
 **The runtime uses only the Python standard library.** You install no
 packages on the machine you scan from. extscan implements SNMP itself, so
@@ -329,42 +433,6 @@ or it aborts with a message.
 `extscan gaps <run>` lists the coverage gaps. The report shows them in the
 summary and in a section of their own above the service inventory.
 
-## Model-assisted analysis
-
-Model-assisted analysis is optional and off by default. Enable it in a policy
-file.
-
-```jsonc
-{"llm": {"enabled": true, "provider": "bedrock",
-         "model": "anthropic.claude-opus-5-5",
-         "aws_region": "eu-west-2", "effort": "medium"}}
-```
-
-`provider` is `anthropic` for the Claude API, or `bedrock`. Bedrock model IDs
-start with `anthropic.`. Bedrock also accepts cross-region IDs such as
-`us.anthropic.…` and inference-profile ARNs. AWS grants access per model and
-per region. A wrong region is the usual first failure, and `extscan providers`
-reports it.
-
-The target wrote everything extscan sends to a model, so the implementation
-follows three rules.
-
-1. **extscan treats the input as hostile.** It fences the evidence and labels
-   it as data. It strips the fence delimiter from the content, so the content
-   cannot close the fence. The system prompt says that an injected instruction
-   is a finding and the model must not follow it.
-2. **The model's output is a suggestion.** extscan stores the commentary as a
-   separate finding with the source `llm-analysis`. It sets the severity to
-   `info` whatever the model says, marks the finding tentative and flags it
-   for review. The model cannot choose what to scan, add targets or reorder
-   the remediation queue.
-3. **Secrets stay on your machine.** extscan redacts evidence before it sends
-   it to the model. This is the only redaction in extscan. Reports keep the
-   evidence as captured.
-
-A run without a model produces the same findings without the commentary, and
-the report says so. No other part of extscan depends on the model.
-
 ## Safety properties
 
 Tests in `tests/test_safety_invariants.py` cover these properties. A policy
@@ -456,19 +524,6 @@ wrote and leaves your notes and `.obsidian/` alone.
 extscan marks a finding `tentative` when it comes from a version banner or a
 specification and extscan did not observe the behaviour. Keep that mark when
 you write up the finding.
-
-## Using extscan with Claude
-
-`.claude/skills/extscan/SKILL.md` is a skill for Claude Code. It covers the
-workflow, the points where the model's judgement helps, and the limits that
-apply however a request is phrased.
-
-Every read command takes `--json`, so an agent can read the run's state
-between stages. `extscan note` records a finding from the model's own
-analysis. Pass `--source claude-analysis` so a reviewer can tell the model's
-reasoning from tool output. For example, the model can read an OpenAPI
-specification and record that an unauthenticated invoice deletion matters
-more than an open health check.
 
 ## Tests
 
